@@ -47,9 +47,10 @@ def main():
         env.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
         env["PYTEST_BOORST"] = "1"
         receipts = []
-        for options in (["-p", "no:boorst"], []):
+        for options in (["-p", "no:boorst"], ["test_values.py"]):
+            target = ["test_values.py", *options] if options[0] == "-p" else options
             subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", *options],
+                [sys.executable, "-m", "pytest", "-q", *target],
                 cwd=directory,
                 env=env,
                 check=True,
@@ -72,8 +73,54 @@ def main():
         assert receipt["ids"] == stock["ids"]
         assert receipt["reports"] == stock["reports"]
         assert len(receipt["reports"]) == 3 * 128
+
+        active_components = []
+        if args.expect == "active":
+            active_components.append("ids")
+            version = receipt["pytest_version"]
+            expect_assertions = (
+                sys.implementation.name == "cpython"
+                and sys.version_info[:2] == (3, 14)
+                and getattr(sys, "_is_gil_enabled", lambda: True)()
+                and version in {"9.1.1", "9.2.0"}
+            )
+            if expect_assertions:
+                assert receipt.get("assertions", {}).get("status") == "active", receipt
+            if version in {"9.1.1", "9.2.0"} and sys.platform != "win32":
+                cases = directory / "cases"
+                cases.mkdir()
+                case_paths = []
+                for index in range(32):
+                    rel = f"cases/test_{index:02d}.py"
+                    (directory / rel).write_text(
+                        "def test_case():\n    assert 1 + 1 == 2\n",
+                        encoding="utf-8",
+                    )
+                    case_paths.append(rel)
+                subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", *case_paths],
+                    cwd=directory,
+                    env=env,
+                    check=True,
+                    timeout=60,
+                )
+                discovery = json.loads(
+                    (directory / "receipt.json").read_text(encoding="utf-8")
+                )
+                assert discovery.get("discovery_status") == "active", discovery
+                assert discovery.get("directory_reuses") == 31, discovery
+                active_components.append("discovery")
+                if expect_assertions:
+                    assertions = discovery.get("assertions", {})
+                    assert assertions.get("status") == "active", discovery
+                    assert assertions.get("native_batches", 0) >= 31, discovery
+                    active_components.append("assertions")
+            elif expect_assertions:
+                active_components.append("assertions")
+
+        detail = f" ({', '.join(active_components)})" if active_components else ""
         print(
-            f"Verified {args.expect} on pytest {receipt['pytest_version']}: "
+            f"Verified {args.expect}{detail} on pytest {receipt['pytest_version']}: "
             "128 identical IDs and stock phase outcomes"
         )
 

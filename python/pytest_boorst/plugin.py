@@ -28,6 +28,7 @@ _SOURCE_SHA256 = {
     "9.0.2": "6baee487481ac9da41d36fee0c8870f093aab91b9f507434d5c89620ddf588b8",
     "9.0.3": "6baee487481ac9da41d36fee0c8870f093aab91b9f507434d5c89620ddf588b8",
     "9.1.1": "6baee487481ac9da41d36fee0c8870f093aab91b9f507434d5c89620ddf588b8",
+    "9.2.0": "6baee487481ac9da41d36fee0c8870f093aab91b9f507434d5c89620ddf588b8",
 }
 
 
@@ -331,7 +332,7 @@ def pytest_sessionstart(session):
     if (
         STATE_KEY is None
         or not _enabled(session.config)
-        or pytest.__version__ != "9.1.1"
+        or pytest.__version__ not in {"9.1.1", "9.2.0"}
         or sys.platform == "win32"
         or os.environ.get("PYTEST_DEBUG")
         or sys.implementation.name != "cpython"

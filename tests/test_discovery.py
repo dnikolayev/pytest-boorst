@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-ELIGIBLE = pytest.__version__ == "9.1.1" and sys.platform != "win32"
+ELIGIBLE = pytest.__version__ in {"9.1.1", "9.2.0"} and sys.platform != "win32"
 OBSERVER = """
 import json
 from pathlib import Path
@@ -98,7 +98,7 @@ def grouped_plan(pytester, *, nested=False, package=False, sizes=(32, 32), hook=
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 @pytest.mark.parametrize("package", [False, True])
 def test_multiple_directories_preserve_interleaved_order_and_fixtures(
@@ -123,7 +123,7 @@ def test_multiple_directories_preserve_interleaved_order_and_fixtures(
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 @pytest.mark.parametrize("sizes", [(32, 32), (32, 8)])
 def test_overlapping_parents_keep_stock_fixture_visibility(
@@ -134,13 +134,13 @@ def test_overlapping_parents_keep_stock_fixture_visibility(
     paths.extend(groups[0][len(groups[1]) :])
     state, receipt = compare(pytester, monkeypatch, paths)
     assert len(receipt["nodes"]) == sum(sizes)
-    assert receipt["exitstatus"] == 1
+    assert receipt["exitstatus"] == (1 if pytest.__version__ == "9.1.1" else 0)
     assert state["discovery_status"] == "fallback"
     assert state["directory_reuses"] == 0
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 @pytest.mark.parametrize("sizes, expected", [((32, 8), 31), ((16, 16), 0)])
 def test_small_sibling_groups_keep_stock_discovery(
@@ -154,7 +154,7 @@ def test_small_sibling_groups_keep_stock_discovery(
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 def test_directory_cache_is_separate_and_collection_errors_stay_visible(
     pytester, monkeypatch
@@ -200,7 +200,7 @@ def pytest_sessionstart(session):
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 @pytest.mark.parametrize("package", [False, True])
 def test_directory_outcomes_fixtures_plugins_and_native_ids(
@@ -293,7 +293,7 @@ def test_custom_collection_hooks_keep_call_order_and_counts(
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 @pytest.mark.parametrize(
     "mutation", ["options", "plugins", "directory", "plan", "method"]
@@ -347,7 +347,7 @@ def pytest_sessionstart(session):
 
 
 @pytest.mark.skipif(
-    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1"
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
 )
 def test_repeated_main_restores_session_method(pytester):
     paths = plan(pytester)

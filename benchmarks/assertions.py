@@ -19,7 +19,7 @@ from run import CONFTEXT, command, environment
 MODES = ("stock", "enabled")
 
 
-def invoke(directory, mode, *, receipt=None, write_bytecode=False):
+def invoke(directory, mode, *, receipt=None, write_bytecode=False, coverage_args=()):
     env = environment(mode)
     if write_bytecode:
         env.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -29,7 +29,7 @@ def invoke(directory, mode, *, receipt=None, write_bytecode=False):
         env["BOORST_RECEIPT"] = str(receipt)
     started = time.perf_counter()
     result = subprocess.run(
-        command(mode, False),
+        [*command(mode, False), *coverage_args],
         cwd=directory,
         env=env,
         capture_output=True,
@@ -48,6 +48,7 @@ def main():
     parser.add_argument("--tests", type=int, default=8)
     parser.add_argument("--assertions", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--coverage", action="store_true")
     parser.add_argument(
         "--output", type=Path, default=Path("benchmark-results-assertions.json")
     )
@@ -67,6 +68,7 @@ def main():
         "tests_per_file": args.tests,
         "assertions_per_test": args.assertions,
         "repeats": args.repeats,
+        "coverage_branch": args.coverage,
         "timing": "fresh full-run processes; parity receipts excluded from timing",
         "package_source_sha256": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -82,26 +84,62 @@ def main():
         directory = Path(temporary)
         (directory / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
         (directory / "conftest.py").write_text(CONFTEXT, encoding="utf-8")
-        source = "\n".join(
-            f"def test_value_{test}():\n    value = {test}\n"
-            + "".join(
-                f"    assert value + {number} == {test + number}\n"
-                for number in range(args.assertions)
+        if args.coverage:
+            (directory / "subject.py").write_text(
+                "def add(left, right):\n"
+                "    if right >= 0:\n"
+                "        return left + right\n"
+                "    return left - (-right)\n",
+                encoding="utf-8",
             )
-            for test in range(args.tests)
-        )
+            source = "from subject import add\n\n" + "\n".join(
+                f"def test_value_{test}():\n    value = {test}\n"
+                + "".join(
+                    f"    assert add(value, {operand}) == {test + operand}\n"
+                    for number in range(args.assertions)
+                    for operand in (number if number % 2 == 0 else -number,)
+                )
+                for test in range(args.tests)
+            )
+            timed_cov_args = (
+                "--cov=subject",
+                "--cov-branch",
+                "--cov-report=",
+            )
+        else:
+            source = "\n".join(
+                f"def test_value_{test}():\n    value = {test}\n"
+                + "".join(
+                    f"    assert value + {number} == {test + number}\n"
+                    for number in range(args.assertions)
+                )
+                for test in range(args.tests)
+            )
+            timed_cov_args = ()
         for number in range(args.files):
             (directory / f"test_values_{number:04}.py").write_text(
                 source, encoding="utf-8"
             )
         expected = None
+        expected_coverage = None
         for cache in ("cold", "warm"):
             if cache == "warm":
                 invoke(directory, "stock", write_bytecode=True)
             states = {}
             for mode in MODES:
                 destination = directory / f"{mode}.json"
-                invoke(directory, mode, receipt=destination)
+                cov_json = directory / f"cov-{mode}.json"
+                parity_cov_args = (
+                    (*timed_cov_args[:-1], f"--cov-report=json:{cov_json}")
+                    if args.coverage
+                    else ()
+                )
+                invoke(
+                    directory,
+                    mode,
+                    receipt=destination,
+                    coverage_args=parity_cov_args,
+                )
                 receipt = json.loads(destination.read_text(encoding="utf-8"))
                 states[mode] = receipt.pop("state")
                 if expected is None:
@@ -113,6 +151,26 @@ def main():
                     raise AssertionError(
                         f"Ordered node/phase parity failed: {cache}/{mode}"
                     )
+                if args.coverage:
+                    cov_files = json.loads(cov_json.read_text(encoding="utf-8"))[
+                        "files"
+                    ]
+                    if (
+                        sum(
+                            item["summary"].get("num_branches", 0)
+                            for item in cov_files.values()
+                        )
+                        == 0
+                    ):
+                        raise AssertionError(
+                            f"Expected nonzero branch counts in coverage report: {cache}/{mode}"
+                        )
+                    if expected_coverage is None:
+                        expected_coverage = cov_files
+                    elif cov_files != expected_coverage:
+                        raise AssertionError(
+                            f"Coverage branch parity failed: {cache}/{mode}"
+                        )
             assertion_state = states["enabled"]["assertions"]
             batches = assertion_state["native_batches"]
             if cache == "cold" and not max(1, args.files - 1) <= batches <= args.files:
@@ -126,7 +184,9 @@ def main():
             timings = {mode: [] for mode in MODES}
             for number in range(args.repeats):
                 for mode in MODES[:: 1 if number % 2 == 0 else -1]:
-                    timings[mode].append(invoke(directory, mode))
+                    timings[mode].append(
+                        invoke(directory, mode, coverage_args=timed_cov_args)
+                    )
             medians = {
                 mode: statistics.median(samples) for mode, samples in timings.items()
             }

@@ -14,7 +14,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheels", type=Path, required=True)
     parser.add_argument("--expect-native", action="store_true")
+    parser.add_argument("--pytest-version", default="9.2.0")
     args = parser.parse_args()
+    expected_posix_reuses = 62 if args.pytest_version in {"9.1.1", "9.2.0"} else 0
     trial = Path(__file__).with_name("try.py").resolve()
     with tempfile.TemporaryDirectory(prefix="boorst-trial-check-") as temporary:
         root = Path(temporary)
@@ -26,7 +28,14 @@ def main():
             "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
         )
         subprocess.run(
-            ["uv", "pip", "install", "--python", str(executable), "pytest==9.1.1"],
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(executable),
+                f"pytest=={args.pytest_version}",
+            ],
             check=True,
         )
         (root / "test_sample.py").write_text(
@@ -52,7 +61,7 @@ def main():
         )
         (root / "pyproject.toml").write_text(
             '[project]\nname = "trial-example"\nversion = "0.0.0"\n'
-            'dependencies = ["pytest==9.1.1"]\n',
+            f'dependencies = ["pytest=={args.pytest_version}"]\n',
             encoding="utf-8",
         )
         (root / "uv.lock").write_text("unchanged example lock\n", encoding="utf-8")
@@ -74,14 +83,14 @@ def main():
             "after = versions()\n"
             "assert {k: v for k, v in after.items() if k != 'pytest-boorst'} == before\n"
             "assert after['pytest-boorst'] == trial.VERSION\n"
-            "import pytest\nassert pytest.__version__ == '9.1.1'\n"
+            f"import pytest\nassert pytest.__version__ == {args.pytest_version!r}\n"
             "assert os.environ['PYTEST_BOORST'] == '1'\n"
             "assert all(Path(p).read_bytes() == data for p, data in files.items())\n"
             f"assert ('pytest_boorst._native' in sys.modules) is {args.expect_native!r}\n"
             "sys.argv = ['try.py', '-q', *[f'cases_{g}/test_{g}_{i:02d}.py' for i in range(32) for g in range(2)]]\n"
             "assert trial.main() == 0\n"
             "state = json.loads(Path('state.json').read_text())\n"
-            "assert state.get('directory_reuses', 0) == (0 if sys.platform == 'win32' else 62)\n"
+            f"assert state.get('directory_reuses', 0) == (0 if sys.platform == 'win32' else {expected_posix_reuses})\n"
             "sys.argv = ['try.py', '-q', 'test_sample.py::test_fail']\n"
             "assert trial.main() == 1\n"
             "env = os.environ.copy()\n"
@@ -93,7 +102,7 @@ def main():
             f"assert state.get('native_calls', 0) == int({args.expect_native!r})\n"
             "assert subprocess.run(command + ['-q', *paths], env=env).returncode == 0\n"
             "state = json.loads(Path('state.json').read_text())\n"
-            "assert state.get('directory_reuses', 0) == (0 if sys.platform == 'win32' else 62)\n"
+            f"assert state.get('directory_reuses', 0) == (0 if sys.platform == 'win32' else {expected_posix_reuses})\n"
             "assert subprocess.run(command + ['-q', 'test_sample.py::test_fail'], env=env).returncode == 1\n"
             "assert subprocess.run(command + ['-q', '-p', 'no:boorst', 'test_sample.py::test_pass'], env=env).returncode == 0\n"
             "assert json.loads(Path('state.json').read_text()) == {}\n"
@@ -103,7 +112,7 @@ def main():
             f"assert state.get('native_calls', 0) == int({args.expect_native!r})\n"
             "assert subprocess.run(command + ['-q', *paths], env=env).returncode == 0\n"
             "state = json.loads(Path('state.json').read_text())\n"
-            "assert state.get('directory_reuses', 0) == (0 if sys.platform == 'win32' else 62)\n"
+            f"assert state.get('directory_reuses', 0) == (0 if sys.platform == 'win32' else {expected_posix_reuses})\n"
             "assert subprocess.run(command + ['-q', 'test_sample.py::test_fail'], env=env).returncode == 1\n"
             "assert subprocess.run(['uv', 'run', '--no-sync', 'pytest', '-q', 'test_sample.py::test_pass'], env=env).returncode == 0\n"
             "assert json.loads(Path('state.json').read_text())['status'] == 'disabled'\n"

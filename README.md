@@ -54,7 +54,7 @@ Release assets contain the same wheels, source distribution and SHA-256 manifest
 ## Compatibility boundary
 
 The parameter-ID adapter is explicitly tested on **pytest 7.4.4, 8.4.2, 9.0.2, 9.0.3,
-and 9.1.1 on CPython 3.10–3.14 with the GIL enabled**. Other pytest 7/8/9 releases
+9.1.1, and 9.2.0 on CPython 3.10–3.14 with the GIL enabled**. Other pytest 7/8/9 releases
 can activate only when the original method's source matches a verified implementation
 from the same major version and its runtime code matches that source. Unknown or
 modified implementations and missing or unloadable native extensions use stock
@@ -77,7 +77,7 @@ preserved on pytest 9, and hidden parameter IDs stay with pytest on releases
 that provide them. Pytest 7 already has linear duplicate bookkeeping, so its
 native helper may provide little full-run improvement.
 
-On **pytest 9.1.1, CPython 3.10–3.14, Linux and macOS**, directory discovery can
+On **pytest 9.1.1 and 9.2.0, CPython 3.10–3.14, Linux and macOS**, directory discovery can
 reuse successful reports for directories with at least 32 distinct `.py` files
 passed as plain arguments. Groups may be interleaved across several directories;
 smaller groups retain stock discovery. Selected parent directories must not
@@ -94,16 +94,22 @@ stock discovery because directory reuse has not been validated there; this does
 not establish a Windows-specific defect. Plugins inspecting discarded collectors or pytest's private
 collection-cache layout are outside this guarded compatibility boundary.
 
-On **pytest 9.1.1 and GIL-enabled CPython 3.14**, `--boorst` also fills generated
+On **pytest 9.1.1 and 9.2.0 and GIL-enabled CPython 3.14**, `--boorst` also fills generated
 assertion-node locations in Rust batches at module boundaries. Pytest constructs
 the assertion code as usual; batching reduces crossings into the native helper.
+Plugin installation stays on lightweight standby until a module actually needs
+rewriting, avoiding source-compilation overhead when bytecode caches are warm.
 The adapter handles verified fresh-file rewriting through a private rewriter
 subclass. Pytest's global rewriter class and direct `rewrite_asserts` calls retain
 their usual behavior.
 
-Modified source/runtime code, custom AST classes or metadata, tracing, profiling,
-monitoring, unsupported configuration and unavailable native helpers use stock
-location updates. The assertion-pass hook uses stock rewriting; tuple-assertion
+Modified source/runtime code, custom AST classes or metadata, `sys.settrace` or
+`sys.setprofile` instrumentation, non-coverage `sys.monitoring` tools, local
+monitoring events on rewriter/AST helpers, unsupported configuration and
+unavailable native helpers use stock location updates. Standard `coverage.py`
+execution on CPython 3.14 (`sys.monitoring` `PY_START` without tracing pytest or
+stdlib AST internals) remains eligible for native batching and preserves line and
+branch coverage arcs. The assertion-pass hook uses stock rewriting; tuple-assertion
 warnings flush pending locations before continuing with stock updates. Native
 declines replay stock locations. Other pytest/Python versions retain their existing
 ID/discovery paths and stock assertion rewriting. The summary reports the assertion
@@ -237,7 +243,7 @@ cargo test --locked --lib
 PyO3 extension. GitHub CI installs built wheels and tests Python 3.10–3.14 on Linux,
 plus macOS and Windows smoke coverage, and rebuilds the source distribution.
 The Linux Python 3.10–3.14 wheel lanes also run ID, plugin-integration, profiler, scheduling and installed-wheel
-smoke checks with pytest 7.4.4 and 8.4.2 in separate environments. The Python 3.12
+smoke checks with pytest 7.4.4, 8.4.2, and 9.1.1 in separate environments (including the full suite on 9.1.1). The Python 3.12
 lane also runs the complete suite with pytest 9.0.2 and 9.0.3.
 Normal wheel-installation checks preserve pytest 6.2.5 in a separate environment
 and compare fallback IDs and phase outcomes against stock pytest.
@@ -272,8 +278,14 @@ A separate local 0.1.0 candidate comparison on CPython 3.14.7 / pytest 9.1.1 use
 | Warm bytecode cache | 0.2231 s | 0.2537 s | 13.74% more (31 ms) |
 
 The cold run used 32 native module batches; the warm run used none. Both preserved
-ordered IDs and phase outcomes. Startup verification can outweigh savings when
-little rewriting is needed. See [raw evidence and limits](RESULTS.md#assertion-location-batching).
+ordered IDs and phase outcomes. In 0.1.2, lazy verification defers full source and
+AST-schema checks until the first rewritten module, and allows `coverage.py`'s
+`sys.monitoring` `PY_START` hook when rewriter/AST internals are untraced. Five
+alternating full-run pairs on macOS ARM64, CPython 3.14.7 and pytest 9.2.0 measured
+1.3511 s stock versus 1.1450 s enabled on cold cache (15.26% less), 1.8581 s stock
+versus 1.4706 s enabled on cold cache with `--cov --cov-branch` (20.86% less), and
+0.3121 s stock versus 0.3238 s enabled on warm plain cache (11.8 ms difference).
+See [raw evidence and limits](RESULTS.md#assertion-location-batching).
 
 Most ID savings come from the algorithm: the optimized Python comparison took
 6.739 s for duplicate IDs, versus 6.685 s with Rust. The isolated helper took

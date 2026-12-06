@@ -55,8 +55,8 @@ def main():
     ):
         parser.error("use files >= 64, repeats >= 1, and >=32 files per directory")
     version = importlib.metadata.version("pytest")
-    if version != "9.1.1":
-        parser.error("discovery acceleration currently requires pytest 9.1.1")
+    if version not in {"9.1.1", "9.2.0"}:
+        parser.error("discovery acceleration currently requires pytest 9.1.1 or 9.2.0")
     import pytest_boorst
 
     package_root = Path(pytest_boorst.__file__).parent

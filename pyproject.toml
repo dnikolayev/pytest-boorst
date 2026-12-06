@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pytest-boorst"
-version = "0.1.1"
+version = "0.1.2"
 description = "Guarded Rust-powered acceleration for pytest"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -28,7 +28,7 @@ boorst = "pytest_boorst.plugin"
 [dependency-groups]
 dev = [
     "maturin>=1.9,<2",
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-asyncio>=1,<2",
     "pytest-cov>=7,<8",
     "pytest-xdist>=3.8,<4",

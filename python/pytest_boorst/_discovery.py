@@ -7,17 +7,26 @@ import inspect
 from collections import Counter
 from pathlib import Path
 
+import pytest
 from _pytest.main import Dir, Session
 from _pytest.python import Package
 
 MIN_FILES = 32
 _METHODS = (Session.collect, Session._collect_one_node, Dir.collect, Package.collect)
-_METHOD_HASHES = (
-    "059b4635fb9e56688b817887ea750616b10738cb6d29571f5b7721f401dc32d6",
-    "41c0b9cb38ec89c9157f5df1c6d6af9b3986f45de538c02366c5887e63065225",
-    "f314ca1c43aa632c04b5570c9b273419aa848c3dcf9275aa58d6091a8bd36848",
-    "2dc823bfc8facccd8af8e0b2c61363202832efd0feee92d7ebacc8c70e9f1ff8",
-)
+_METHOD_HASHES = {
+    "9.1.1": (
+        "059b4635fb9e56688b817887ea750616b10738cb6d29571f5b7721f401dc32d6",
+        "41c0b9cb38ec89c9157f5df1c6d6af9b3986f45de538c02366c5887e63065225",
+        "f314ca1c43aa632c04b5570c9b273419aa848c3dcf9275aa58d6091a8bd36848",
+        "2dc823bfc8facccd8af8e0b2c61363202832efd0feee92d7ebacc8c70e9f1ff8",
+    ),
+    "9.2.0": (
+        "059b4635fb9e56688b817887ea750616b10738cb6d29571f5b7721f401dc32d6",
+        "31abbc635e55bea60278897dccf66c3ee524c6b9c0dc3d9c8577442c6c1b629c",
+        "f314ca1c43aa632c04b5570c9b273419aa848c3dcf9275aa58d6091a8bd36848",
+        "2dc823bfc8facccd8af8e0b2c61363202832efd0feee92d7ebacc8c70e9f1ff8",
+    ),
+}
 _HOOKS = (
     "pytest_collect_directory",
     "pytest_collect_file",
@@ -27,7 +36,7 @@ _HOOKS = (
     "pytest_make_collect_report",
     "pytest_collectreport",
 )
-_HOOK_HASHES = {
+_COMMON_HOOK_HASHES = {
     "pytest_boorst._profile.Profiler.pytest_make_collect_report": "ca71a57916d0318e17b29858abf8bbf9ce40f9344f7a037e56e610677f83f9e9",
     "_pytest.python.pytest_pycollect_makemodule": "942b7cdbbcf74ea989b5b373f8429c1b0570f26c31c3d084330e0c3f6fe83f15",
     "_pytest.main.Session.pytest_collectstart": "bcd2d6b3082c4a77f602a5453a9e551669491ef8a505ee9f8efab75710de15ac",
@@ -37,11 +46,22 @@ _HOOK_HASHES = {
     "_pytest.python.pytest_collect_file": "8812fc7a1632f71df0f2aaea1e61b011e8293b41166135b9e8561088a7ff22f3",
     "_pytest.doctest.pytest_collect_file": "674f6e18c5e7e3596fbadd8c77f6f6e78f409fa931e48e3bc113b340ed0596ba",
     "_pytest.main.pytest_ignore_collect": "7329f1c31d9a480829163bd7d1a3083b3ffe434553edbc2c3ff7a3636b41cf08",
-    "_pytest.runner.pytest_make_collect_report": "dd5756e160df76070b1cdbabf033ce39b5a5392320106eb42409b2bd82022d08",
     "_pytest.capture.CaptureManager.pytest_make_collect_report": "d2f4f10b82e12a841c41bd07310902cd727c044ac502611f99afd6b8f81de122",
-    "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "29629dfaf02a19320d591003af61b89743f472fb2e370dc23067ee71f0b786d3",
-    "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "52a840fb38a24163aa35e4adea902fe4e1206c19d4b8b51a2984b27c71129bc9",
     "_pytest.terminal.TerminalReporter.pytest_collectreport": "1e4d932bbc21fa9f4b68e25bdbd0cf5dce6ff8d6c508a19463083dc532e8e946",
+}
+_HOOK_HASHES = {
+    "9.1.1": {
+        **_COMMON_HOOK_HASHES,
+        "_pytest.runner.pytest_make_collect_report": "dd5756e160df76070b1cdbabf033ce39b5a5392320106eb42409b2bd82022d08",
+        "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "29629dfaf02a19320d591003af61b89743f472fb2e370dc23067ee71f0b786d3",
+        "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "52a840fb38a24163aa35e4adea902fe4e1206c19d4b8b51a2984b27c71129bc9",
+    },
+    "9.2.0": {
+        **_COMMON_HOOK_HASHES,
+        "_pytest.runner.pytest_make_collect_report": "c77fb7fd1e18c912bcdcc98721427702ace6f974883bc5fb58540a1b1d2c670e",
+        "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "e892d6afc45832a3cc2c590003b1ad48f21ff353dbdd414dbbf0869bf4cb70a8",
+        "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "9e434c0e34f67a81790dc16e645184865fd588e18dd1dfd3de3efc448b425435",
+    },
 }
 
 
@@ -111,17 +131,26 @@ def install(session, state):
             for arg, path in zip(config.args, paths, strict=True)
         ):
             return
+        method_hashes = _METHOD_HASHES.get(pytest.__version__)
+        hook_hashes = _HOOK_HASHES.get(pytest.__version__)
         if (
-            (Session.collect, Session._collect_one_node, Dir.collect, Package.collect)
+            method_hashes is None
+            or hook_hashes is None
+            or (
+                Session.collect,
+                Session._collect_one_node,
+                Dir.collect,
+                Package.collect,
+            )
             != _METHODS
             or "_collect_one_node" in session.__dict__
-            or tuple(map(_hash, _METHODS)) != _METHOD_HASHES
+            or tuple(map(_hash, _METHODS)) != method_hashes
         ):
             return
         hooks = _hooks(config)
         for function, _, _, _ in hooks:
             name = f"{function.__module__}.{function.__qualname__}"
-            if hasattr(function, "__wrapped__") or _hash(function) != _HOOK_HASHES.get(
+            if hasattr(function, "__wrapped__") or _hash(function) != hook_hashes.get(
                 name
             ):
                 return

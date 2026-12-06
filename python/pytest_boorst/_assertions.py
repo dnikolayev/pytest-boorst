@@ -1,16 +1,19 @@
 """Guarded batching of locations in freshly parsed pytest assertion trees."""
 
+import _imp
 import ast
 import builtins
+import collections
 import gc
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import itertools
 import sys
 import textwrap
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from types import (
     BuiltinFunctionType,
     CodeType,
@@ -29,6 +32,11 @@ from _pytest.config.argparsing import Parser
 from . import _assertion_fingerprints as fingerprints
 from ._assertion_schema import MISSING, SPECIALS, schemas
 from .plugin import _same_code
+
+_COVERAGE_ID = getattr(getattr(sys, "monitoring", None), "COVERAGE_ID", 1)
+_PY_START = getattr(
+    getattr(getattr(sys, "monitoring", None), "events", None), "PY_START", 1
+)
 
 
 def make_plan(native):
@@ -115,12 +123,62 @@ def _native_defaultdict(value):
     )
 
 
-def _observed_runtime():
+def _native_deque(value):
+    if (
+        type(value) is not type
+        or value.__module__ != "collections"
+        or value.__name__ != "deque"
+    ):
+        return False
+    for method_name in ("popleft", "extend"):
+        descriptor = vars(value).get(method_name)
+        if (
+            type(descriptor) is not MethodDescriptorType
+            or descriptor.__objclass__ is not value
+            or descriptor.__name__ != method_name
+        ):
+            return False
+    return True
+
+
+def _initial_monitored_codes():
+    rewriter_type = getattr(rewrite, "AssertionRewriter", object)
+    candidates = (
+        vars(rewrite).get("_rewrite_test"),
+        vars(getattr(rewrite, "AssertionRewritingHook", object)).get("exec_module"),
+        vars(ast).get("parse"),
+        vars(ast).get("copy_location"),
+        vars(rewrite).get("traverse_node"),
+        vars(rewriter_type).get("visit_Assert"),
+        vars(rewriter_type).get("run"),
+    )
+    return tuple(
+        code
+        for fn in candidates
+        if type(fn) is FunctionType and type(code := fn.__code__) is CodeType
+    )
+
+
+def _unobserved_monitoring(codes=()):
+    for tool in range(6):
+        name = sys.monitoring.get_tool(tool)
+        if name is None:
+            continue
+        if tool != _COVERAGE_ID or name != "coverage.py":
+            return False
+        if sys.monitoring.get_events(tool) & ~_PY_START:
+            return False
+        if any(sys.monitoring.get_local_events(tool, code) != 0 for code in codes):
+            return False
+    return True
+
+
+def _observed_runtime(codes=()):
     return (
         bool(sys.gettrace())
         or bool(sys.getprofile())
         or bool(gc.callbacks)
-        or any(sys.monitoring.get_tool(tool) is not None for tool in range(6))
+        or not _unobserved_monitoring(codes)
     )
 
 
@@ -328,12 +386,15 @@ class Controller:
 
 def install_native(native, config=None, *, state=None):
     controller = Controller(state)
+    spec = (
+        fingerprints.VERSIONS.get(pytest.__version__)
+        if sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
+        else None
+    )
     if (
-        sys.implementation.name != "cpython"
-        or sys.version_info[:2] != (3, 14)
-        or pytest.__version__ != "9.1.1"
+        spec is None
         or not sys._is_gil_enabled()
-        or _observed_runtime()
+        or _observed_runtime(_initial_monitored_codes())
     ):
         controller._report()
         return controller
@@ -345,25 +406,28 @@ def install_native(native, config=None, *, state=None):
             getattr(plan, "fill_batches", None)
         ):
             raise ValueError("assertion native helper unavailable")
-        rewrite_source, rewrite_code = _compiled_module(
-            rewrite, fingerprints.REWRITE_SHA256
-        )
+        rewrite_source, rewrite_code = _compiled_module(rewrite, spec["rewrite_sha256"])
         _, ast_code = _compiled_module(ast, fingerprints.AST_SHA256)
         rewriter_type = rewrite.AssertionRewriter
         class_code = _child_code(rewrite_code, "AssertionRewriter")
         visitor_code = _child_code(ast_code, "NodeVisitor")
         class_checks = [
-            _class_guard(rewriter_type, fingerprints.REWRITER_KEYS),
+            _class_guard(rewriter_type, spec["rewriter_keys"]),
             _class_guard(ast.NodeVisitor, fingerprints.VISITOR_KEYS),
-            _class_guard(rewrite.Sentinel, fingerprints.SENTINEL_KEYS),
         ]
         if rewriter_type.__bases__ != (
             ast.NodeVisitor,
         ) or ast.NodeVisitor.__bases__ != (object,):
             raise ValueError("modified assertion inheritance")
-        if type(rewrite._SCOPE_END_MARKER) is not rewrite.Sentinel or vars(
-            rewrite._SCOPE_END_MARKER
-        ):
+        if spec["sentinel"]:
+            class_checks.append(
+                _class_guard(rewrite.Sentinel, fingerprints.SENTINEL_KEYS)
+            )
+            if type(rewrite._SCOPE_END_MARKER) is not rewrite.Sentinel or vars(
+                rewrite._SCOPE_END_MARKER
+            ):
+                raise ValueError("modified assertion sentinel")
+        elif "Sentinel" in vars(rewrite) or "_SCOPE_END_MARKER" in vars(rewrite):
             raise ValueError("modified assertion sentinel")
         functions = []
         bindings = []
@@ -376,6 +440,8 @@ def install_native(native, config=None, *, state=None):
                 if owner is ast or owner is ast.NodeVisitor
                 else config_module
                 if owner is Config
+                else importlib.util
+                if owner is importlib.util
                 else rewrite
             )
             if (
@@ -392,7 +458,10 @@ def install_native(native, config=None, *, state=None):
                 bind(rewriter_type, name, _child_code(class_code, name))
         for name in ("visit", "generic_visit"):
             bind(ast.NodeVisitor, name, _child_code(visitor_code, name))
-        for name in ("iter_fields", "iter_child_nodes", "copy_location"):
+        ast_helpers = ("iter_fields", "iter_child_nodes", "copy_location") + (
+            ("walk",) if spec["source_hash"] else ()
+        )
+        for name in ast_helpers:
             bind(ast, name, _child_code(ast_code, name))
         bind(
             ast,
@@ -401,7 +470,10 @@ def install_native(native, config=None, *, state=None):
             ("<unknown>", "exec"),
             dict(type_comments=False, feature_version=None, optimize=-1),
         )
-        for name in ("_rewrite_test", "traverse_node"):
+        rewrite_helpers = ("_rewrite_test", "traverse_node") + (
+            ("_walrus_targets",) if spec["source_hash"] else ()
+        )
+        for name in rewrite_helpers:
             bind(rewrite, name, _child_code(rewrite_code, name))
         bind(
             rewrite,
@@ -411,10 +483,24 @@ def install_native(native, config=None, *, state=None):
         )
         config_checks = []
         if config is not None:
-            _, config_code = _compiled_module(config_module, fingerprints.CONFIG_SHA256)
+            config_source = inspect.getsource(config_module)
+            if (
+                hashlib.sha256(config_source.encode()).hexdigest()
+                != spec["config_sha256"]
+            ):
+                raise ValueError("unrecognized config implementation")
+            getini_source = inspect.getsource(Config.getini)
+            if getini_source not in config_source:
+                raise ValueError("unrecognized config method")
+            config_code = compile(
+                "from __future__ import annotations\nclass Config:\n" + getini_source,
+                "<verified config source>",
+                "exec",
+                dont_inherit=True,
+                optimize=sys.flags.optimize,
+            )
             config_class_code = _child_code(config_code, "Config")
-            for name in ("getini",):
-                bind(Config, name, _child_code(config_class_code, name))
+            bind(Config, "getini", _child_code(config_class_code, "getini"))
             config_checks.extend(_lookup_checks(Config, ("_parser", "_inicache")))
             config_checks.extend(_lookup_checks(Parser, ("_ini_aliases",)))
             if any(
@@ -423,15 +509,54 @@ def install_native(native, config=None, *, state=None):
                 if name not in ("__dict__", "__init__")
             ):
                 raise ValueError("modified config lookup")
-        modules = (
+        modules = [
             (rewrite, "ast", ast),
             (rewrite, "itertools", itertools),
-            (rewrite, "defaultdict", defaultdict),
             (rewrite, "Config", Config),
             (itertools, "count", itertools.count),
-        )
-        if not _native_counter(itertools.count) or not _native_defaultdict(defaultdict):
+        ]
+        if not _native_counter(itertools.count):
             raise ValueError("modified assertion constructor")
+        if spec["defaultdict"]:
+            if not _native_defaultdict(defaultdict):
+                raise ValueError("modified assertion constructor")
+            modules.append((rewrite, "defaultdict", defaultdict))
+        if spec["source_hash"]:
+            if not _native_deque(deque):
+                raise ValueError("modified assertion constructor")
+            source_hash_fn = importlib.util.source_hash
+            source_hash_source = inspect.getsource(source_hash_fn)
+            if (
+                hashlib.sha256(source_hash_source.encode()).hexdigest()
+                != fingerprints.SOURCE_HASH_SHA256
+                or type(_imp.source_hash) is not BuiltinFunctionType
+                or _imp.source_hash.__module__ != "_imp"
+                or _imp.source_hash.__name__ != "source_hash"
+                or type(_imp.pyc_magic_number_token) is not int
+            ):
+                raise ValueError("modified source hash helper")
+            source_hash_code = compile(
+                "import _imp\n" + source_hash_source,
+                "<verified source hash>",
+                "exec",
+                dont_inherit=True,
+                optimize=sys.flags.optimize,
+            )
+            bind(
+                importlib.util,
+                "source_hash",
+                _child_code(source_hash_code, "source_hash"),
+            )
+            modules.extend(
+                (
+                    (collections, "deque", deque),
+                    (rewrite, "importlib", importlib),
+                    (importlib, "util", importlib.util),
+                    (_imp, "source_hash", _imp.source_hash),
+                    (_imp, "pyc_magic_number_token", _imp.pyc_magic_number_token),
+                )
+            )
+        modules = tuple(modules)
         if any(
             vars(owner).get(name) is not expected for owner, name, expected in modules
         ):
@@ -474,6 +599,19 @@ def install_native(native, config=None, *, state=None):
         original = rewrite._rewrite_test
         original_visit = rewriter_type.visit_Assert
         original_run = rewriter_type.run
+        exec_module = vars(rewrite.AssertionRewritingHook).get("exec_module")
+        if type(exec_module) is not FunctionType:
+            raise ValueError("modified assertion hook")
+        monitored_codes = (
+            original.__code__,
+            exec_module.__code__,
+            ast.parse.__code__,
+            ast.copy_location.__code__,
+            rewrite.traverse_node.__code__,
+            original_visit.__code__,
+            original_run.__code__,
+        )
+        use_source_hash = spec["source_hash"]
 
         def eligible(*, cached=True):
             return (
@@ -485,7 +623,7 @@ def install_native(native, config=None, *, state=None):
                 and not sys.gettrace()
                 and not sys.getprofile()
                 and sys._is_gil_enabled()
-                and all(sys.monitoring.get_tool(tool) is None for tool in range(6))
+                and _unobserved_monitoring(monitored_codes)
                 and all(
                     vars(owner).get(name) is value for owner, name, value in bindings
                 )
@@ -578,10 +716,21 @@ def install_native(native, config=None, *, state=None):
                 controller._report()
                 return original(fn, current_config)
             namespace, builtin_namespace = original.__globals__, original.__builtins__
-            stat = namespace["os"].stat(fn)
-            source = fn.read_bytes()
+            if use_source_hash:
+                source = fn.read_bytes()
+                stamp = namespace["importlib"].util.source_hash(source)
+                stamp_trusted = type(stamp) is bytes
+            else:
+                stamp = namespace["os"].stat(fn)
+                source = fn.read_bytes()
+                stamp_trusted = True
             filename = current_builtin(namespace, builtin_namespace, "str")(fn)
-            trusted = type(source) is bytes and type(filename) is str and eligible()
+            trusted = (
+                stamp_trusted
+                and type(source) is bytes
+                and type(filename) is str
+                and eligible()
+            )
             tree = namespace["ast"].parse(source, filename=filename)
             if not trusted or not eligible():
                 controller.counts["guard_fallback"] += 1
@@ -608,7 +757,7 @@ def install_native(native, config=None, *, state=None):
             code = current_builtin(namespace, builtin_namespace, "compile")(
                 tree, filename, "exec", dont_inherit=True
             )
-            return stat, code
+            return stamp, code
 
         # Keep the verified stock entry binding in its guard; our wrapper owns it now.
         bindings.remove((rewrite, "_rewrite_test", original))
@@ -646,10 +795,10 @@ def install(config, state):
     if (
         sys.implementation.name != "cpython"
         or sys.version_info[:2] != (3, 14)
-        or pytest.__version__ != "9.1.1"
+        or pytest.__version__ not in fingerprints.VERSIONS
         or type(config) is not Config
         or not sys._is_gil_enabled()
-        or _observed_runtime()
+        or _observed_runtime(_initial_monitored_codes())
     ):
         return None
     try:
@@ -657,7 +806,53 @@ def install(config, state):
     except (ImportError, OSError):
         details["reason"] = "assertion native helper unavailable"
         return None
-    controller = install_native(native, config, state=details)
-    if controller.active:
-        config.add_cleanup(controller.restore)
-    return controller
+    original = vars(rewrite).get("_rewrite_test")
+    if (
+        not callable(getattr(native, "location_plan", None))
+        or type(original) is not FunctionType
+        or hasattr(original, "__wrapped__")
+        or original.__globals__ is not vars(rewrite)
+        or original.__builtins__ is not vars(builtins)
+    ):
+        details["reason"] = (
+            "assertion implementation or native helper could not be verified"
+        )
+        return None
+    controller = None
+    declined = False
+
+    def lazy_rewrite(fn, current_config):
+        nonlocal controller, declined
+        if declined:
+            return original(fn, current_config)
+        if controller is None:
+            if vars(rewrite).get("_rewrite_test") is not lazy_rewrite:
+                declined = True
+                details.update(
+                    status="fallback",
+                    reason=(
+                        "assertion implementation or native helper "
+                        "could not be verified"
+                    ),
+                )
+                return original(fn, current_config)
+            rewrite._rewrite_test = original
+            controller = install_native(native, config, state=details)
+            if not controller.active:
+                declined = True
+                return original(fn, current_config)
+        return controller.replacement(fn, current_config)
+
+    def restore():
+        if controller is not None:
+            controller.restore()
+        elif vars(rewrite).get("_rewrite_test") is lazy_rewrite:
+            rewrite._rewrite_test = original
+
+    details.update(
+        status="active",
+        reason="assertion location batching standby",
+    )
+    rewrite._rewrite_test = lazy_rewrite
+    config.add_cleanup(restore)
+    return lazy_rewrite
