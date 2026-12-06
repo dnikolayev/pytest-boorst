@@ -1,17 +1,38 @@
 """Reuse stock directory reports for a narrow, session-local file plan."""
 
 from __future__ import annotations
+import __future__
 
+import fnmatch
 import hashlib
+import importlib
 import inspect
+import itertools
+import os
+import sys
 from collections import Counter
 from pathlib import Path
+from types import CodeType
 
+import _pytest.main as main_module
 import pytest
+from _pytest.config import Config
 from _pytest.main import Dir, Session
 from _pytest.python import Package
 
+from .plugin import RUNTIME_KEY, _same_code
+
 MIN_FILES = 32
+MIN_LARGE_DIR_ENTRIES = 128
+MIN_SAVED_SCANS = 512
+_PATH_TYPE = type(Path())
+_IGNORE_COLLECT_SHA256 = (
+    "7329f1c31d9a480829163bd7d1a3083b3ffe434553edbc2c3ff7a3636b41cf08"
+)
+_IN_VENV_SHA256 = "e1f959b5e1be9d659b417d1f1660379ede69068652436a7508ea594c558d66d0"
+_XDIST_COLLECTREPORT_SHA256 = (
+    "e42fafa57b80b214be0c7693dbfc5d78f0f2da0caf68faa461984277eec868e8"
+)
 _METHODS = (Session.collect, Session._collect_one_node, Dir.collect, Package.collect)
 _METHOD_HASHES = {
     "9.1.1": (
@@ -55,12 +76,16 @@ _HOOK_HASHES = {
         "_pytest.runner.pytest_make_collect_report": "dd5756e160df76070b1cdbabf033ce39b5a5392320106eb42409b2bd82022d08",
         "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "29629dfaf02a19320d591003af61b89743f472fb2e370dc23067ee71f0b786d3",
         "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "52a840fb38a24163aa35e4adea902fe4e1206c19d4b8b51a2984b27c71129bc9",
+        "_pytest.junitxml.LogXML.pytest_collectreport": "a6e2a28d17f0451198c7403519336b38c2952b8ef2804d4f9a8206b4b6d73d2b",
+        "xdist.remote.WorkerInteractor.pytest_collectreport": _XDIST_COLLECTREPORT_SHA256,
     },
     "9.2.0": {
         **_COMMON_HOOK_HASHES,
         "_pytest.runner.pytest_make_collect_report": "c77fb7fd1e18c912bcdcc98721427702ace6f974883bc5fb58540a1b1d2c670e",
         "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "e892d6afc45832a3cc2c590003b1ad48f21ff353dbdd414dbbf0869bf4cb70a8",
         "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "9e434c0e34f67a81790dc16e645184865fd588e18dd1dfd3de3efc448b425435",
+        "_pytest.junitxml.LogXML.pytest_collectreport": "6c682ef55cc744046521f5a570996a0add9a15376b4f9f83b1f35b9134506ecc",
+        "xdist.remote.WorkerInteractor.pytest_collectreport": _XDIST_COLLECTREPORT_SHA256,
     },
 }
 
@@ -98,11 +123,213 @@ def _options(config):
     )
 
 
+def _verified_module_function(function, expected_sha256, preamble=""):
+    if hasattr(function, "__wrapped__"):
+        return False
+    source = inspect.getsource(function)
+    if hashlib.sha256(source.encode()).hexdigest() != expected_sha256:
+        return False
+    code = function.__code__
+    flags = sum(
+        getattr(__future__, name).compiler_flag
+        for name in __future__.all_feature_names
+        if code.co_flags & getattr(__future__, name).compiler_flag
+    )
+    module_code = compile(
+        preamble + source,
+        "<verified discovery helper>",
+        "exec",
+        flags=flags,
+        dont_inherit=True,
+        optimize=sys.flags.optimize,
+    )
+    compiled = next(
+        value
+        for value in module_code.co_consts
+        if type(value) is CodeType and value.co_name == function.__name__
+    )
+    return _same_code(code, compiled)
+
+
+def _verified_xdist_worker_hook(function):
+    if (
+        function.__module__ != "__channelexec__"
+        or function.__qualname__ != "WorkerInteractor.pytest_collectreport"
+        or hasattr(function, "__wrapped__")
+        or function.__defaults__ is not None
+        or function.__kwdefaults__ is not None
+        or function.__closure__ is not None
+    ):
+        return False
+    try:
+        remote = importlib.import_module("xdist.remote")
+        reference = remote.WorkerInteractor.pytest_collectreport
+        if (
+            hasattr(reference, "__wrapped__")
+            or _hash(reference) != _XDIST_COLLECTREPORT_SHA256
+        ):
+            return False
+        return _same_code(function.__code__, reference.__code__)
+    except (ImportError, OSError, TypeError, AttributeError, ValueError):
+        return False
+
+
+def _qualifies_parent(parent: Path, count: int) -> bool:
+    if count >= MIN_FILES:
+        return True
+    if count < 2:
+        return False
+    try:
+        with os.scandir(parent) as entries_iter:
+            entry_count = sum(
+                1 for _ in itertools.islice(entries_iter, MIN_SAVED_SCANS)
+            )
+    except OSError:
+        return False
+    return (
+        entry_count >= MIN_LARGE_DIR_ENTRIES
+        and (count - 1) * entry_count >= MIN_SAVED_SCANS
+    )
+
+
+def install_ignore_collect(session, state):
+    config = session.config
+    state["ignore_collect_reuses"] = 0
+    if type(config) is not Config:
+        return
+    try:
+        orig_ignore = main_module.pytest_ignore_collect
+        orig_in_venv = main_module._in_venv
+        orig_absolutepath = main_module.absolutepath
+        orig_fnmatch_ex = main_module.fnmatch_ex
+        orig_fnmatch = fnmatch.fnmatch
+        orig_getoption = Config.getoption
+        orig_getini = Config.getini
+        orig_getconftest_pathlist = Config._getconftest_pathlist
+        if not _verified_module_function(
+            orig_ignore, _IGNORE_COLLECT_SHA256, "import fnmatch\n"
+        ) or not _verified_module_function(orig_in_venv, _IN_VENV_SHA256):
+            return
+        matching_impls = [
+            impl
+            for impl in config.hook.pytest_ignore_collect.get_hookimpls()
+            if impl.function is orig_ignore
+            and not impl.wrapper
+            and not impl.hookwrapper
+        ]
+        if len(matching_impls) != 1:
+            return
+        target_impl = matching_impls[0]
+    except (
+        OSError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        SyntaxError,
+        StopIteration,
+    ):
+        return
+
+    cached_ignore_key = None
+    cached_ignore_set = frozenset()
+    cached_glob_key = None
+    cached_glob_tuple = ()
+
+    def fast_ignore_collect(collection_path: Path, current_config: Config):
+        nonlocal \
+            cached_ignore_key, \
+            cached_ignore_set, \
+            cached_glob_key, \
+            cached_glob_tuple
+        if (
+            current_config is not config
+            or type(collection_path) is not _PATH_TYPE
+            or main_module.pytest_ignore_collect is not orig_ignore
+            or main_module._in_venv is not orig_in_venv
+            or main_module.absolutepath is not orig_absolutepath
+            or main_module.fnmatch_ex is not orig_fnmatch_ex
+            or fnmatch.fnmatch is not orig_fnmatch
+            or Config.getoption is not orig_getoption
+            or Config.getini is not orig_getini
+            or Config._getconftest_pathlist is not orig_getconftest_pathlist
+            or "getoption" in vars(config)
+            or "getini" in vars(config)
+            or "_getconftest_pathlist" in vars(config)
+        ):
+            restore_ignore()
+            return orig_ignore(collection_path, current_config)
+
+        if collection_path.name == "__pycache__":
+            return True
+
+        conftest_ignores = config._getconftest_pathlist(
+            "collect_ignore", path=collection_path.parent
+        )
+        excludeopt = config.getoption("ignore")
+        if excludeopt:
+            cwd = os.getcwd()
+            key = (cwd, tuple(excludeopt))
+            if key != cached_ignore_key:
+                cached_ignore_set = frozenset(orig_absolutepath(x) for x in excludeopt)
+                cached_ignore_key = key
+            else:
+                state["ignore_collect_reuses"] += 1
+            if (conftest_ignores and collection_path in conftest_ignores) or (
+                collection_path in cached_ignore_set
+            ):
+                return True
+        elif conftest_ignores and collection_path in conftest_ignores:
+            return True
+
+        conftest_globs = config._getconftest_pathlist(
+            "collect_ignore_glob", path=collection_path.parent
+        )
+        excludeglobopt = config.getoption("ignore_glob")
+        if conftest_globs or excludeglobopt:
+            path_str = str(collection_path)
+            if conftest_globs and any(
+                orig_fnmatch(path_str, str(glob)) for glob in conftest_globs
+            ):
+                return True
+            if excludeglobopt:
+                cwd = os.getcwd()
+                gkey = (cwd, tuple(excludeglobopt))
+                if gkey != cached_glob_key:
+                    cached_glob_tuple = tuple(
+                        str(orig_absolutepath(x)) for x in excludeglobopt
+                    )
+                    cached_glob_key = gkey
+                if any(orig_fnmatch(path_str, glob) for glob in cached_glob_tuple):
+                    return True
+
+        allow_in_venv = config.getoption("collect_in_virtualenv")
+        is_dir = collection_path.is_dir()
+        if is_dir:
+            if not allow_in_venv and orig_in_venv(collection_path):
+                return True
+            norecursepatterns = config.getini("norecursedirs")
+            if any(orig_fnmatch_ex(pat, collection_path) for pat in norecursepatterns):
+                return True
+
+        return None
+
+    def restore_ignore():
+        if target_impl.function is fast_ignore_collect:
+            target_impl.function = orig_ignore
+
+    target_impl.function = fast_ignore_collect
+    if RUNTIME_KEY is not None:
+        config.stash.setdefault(RUNTIME_KEY, {})["fast_ignore_collect"] = (
+            fast_ignore_collect
+        )
+    config.add_cleanup(restore_ignore)
+
+
 def install(session, state):
     config = session.config
+    install_ignore_collect(session, state)
     state.update(discovery_status="fallback", directory_reuses=0)
-    # ponytail: only large sibling groups; small groups keep stock discovery.
-    if len(config.args) < MIN_FILES or any(
+    if len(config.args) < 2 or any(
         getattr(config.option, name, False)
         for name in (
             "pyargs",
@@ -117,7 +344,11 @@ def install(session, state):
     try:
         paths = [Path(arg).absolute() for arg in config.args]
         groups = Counter(path.parent for path in paths)
-        parents = {parent for parent, count in groups.items() if count >= MIN_FILES}
+        parents = {
+            parent
+            for parent, count in groups.items()
+            if _qualifies_parent(parent, count)
+        }
         # Overlapping parents rebuild child collectors and change fixture visibility.
         if not parents or any(
             parent in groups for child in groups for parent in child.parents
@@ -147,8 +378,17 @@ def install(session, state):
             or tuple(map(_hash, _METHODS)) != method_hashes
         ):
             return
+        fast_ignore = (
+            config.stash.get(RUNTIME_KEY, {}).get("fast_ignore_collect")
+            if RUNTIME_KEY is not None
+            else None
+        )
         hooks = _hooks(config)
         for function, _, _, _ in hooks:
+            if fast_ignore is not None and function is fast_ignore:
+                continue
+            if _verified_xdist_worker_hook(function):
+                continue
             name = f"{function.__module__}.{function.__qualname__}"
             if hasattr(function, "__wrapped__") or _hash(function) != hook_hashes.get(
                 name

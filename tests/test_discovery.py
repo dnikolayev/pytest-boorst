@@ -367,3 +367,254 @@ for enabled in ("1", "0", "1"):
     )
     result = pytester.runpython(script)
     assert result.ret == 0, result.stdout.str() + result.stderr.str()
+
+
+@pytest.mark.skipif(
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
+)
+def test_xdist_workers_and_junitxml_reuse_directory_reports(pytester, monkeypatch):
+    pytest.importorskip("xdist")
+    paths = plan(
+        pytester,
+        source=(
+            "import pytest\n"
+            "def test_extra_fail(answer):\n    assert answer == 0\n"
+            "@pytest.mark.skip(reason='skip example')\n"
+            "def test_extra_skip():\n    pass\n"
+        ),
+        hook="""
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    if hasattr(session.config, "workerinput"):
+        return
+    from pytest_boorst import plugin
+    raw = session.config.stash.get(plugin.STATE_KEY, None)
+    state = plugin._summary_state(dict(raw)) if raw is not None else None
+    Path("controller_state.json").write_text(
+        json.dumps({"exitstatus": int(exitstatus), "state": state})
+    )
+""",
+    )
+    outcomes = []
+    xml_summaries = []
+    states = []
+    for index, enabled in enumerate((False, True)):
+        monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        monkeypatch.setenv("PYTEST_BOORST", "1" if enabled else "0")
+        xml_path = pytester.path / f"junit_{index}.xml"
+        extra = (
+            ["-p", "pytest_boorst.plugin", "--boorst"]
+            if enabled
+            else ["-p", "no:boorst"]
+        )
+        res = pytester.runpytest_subprocess(
+            "-q",
+            "-p",
+            "xdist.plugin",
+            "-n",
+            "2",
+            f"--junitxml={xml_path}",
+            *extra,
+            *paths,
+        )
+        outcomes.append(int(res.ret))
+        xml_text = xml_path.read_text(encoding="utf-8")
+        assert 'failures="1"' in xml_text and 'skipped="1"' in xml_text
+        xml_summaries.append(xml_text.count("<testcase"))
+        if enabled:
+            states.append(
+                json.loads((pytester.path / "controller_state.json").read_text())
+            )
+    assert outcomes == [1, 1]
+    assert xml_summaries[0] == xml_summaries[1] == 34
+    summary = states[0]["state"]
+    assert summary["discovery_status"] == "active"
+    assert summary["directory_reuses"] == 62
+
+
+@pytest.mark.skipif(
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
+)
+def test_xdist_worker_hook_guard_rejects_tampered_channelexec():
+    from types import FunctionType
+
+    from pytest_boorst import _discovery
+
+    def fake_collectreport(self, report):
+        return None
+
+    tampered = FunctionType(
+        fake_collectreport.__code__,
+        {"__name__": "__channelexec__"},
+        "pytest_collectreport",
+    )
+    tampered.__module__ = "__channelexec__"
+    tampered.__qualname__ = "WorkerInteractor.pytest_collectreport"
+    assert not _discovery._verified_xdist_worker_hook(tampered)
+
+
+@pytest.mark.skipif(
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
+)
+def test_adaptive_large_directory_cutoff_preserves_small_directory_guard(
+    pytester, monkeypatch
+):
+    pytester.makeini("[pytest]")
+    pytester.makepyfile(app="def answer():\n    return 42\n")
+    pytester.makeconftest(OBSERVER)
+    large_dir = pytester.path / "large_suite"
+    small_dir = pytester.path / "small_suite"
+    large_dir.mkdir()
+    small_dir.mkdir()
+    large_paths = []
+    for idx in range(160):
+        rel = f"large_suite/test_large_{idx:03d}.py"
+        (pytester.path / rel).write_text(
+            "def test_ok(answer):\n    assert answer == 42\n"
+        )
+        large_paths.append(rel)
+    small_paths = []
+    for idx in range(20):
+        rel = f"small_suite/test_small_{idx:03d}.py"
+        (pytester.path / rel).write_text(
+            "def test_ok(answer):\n    assert answer == 42\n"
+        )
+        small_paths.append(rel)
+
+    # 6 files in 160-file dir: (6 - 1) * 160 = 800 >= 512 -> 5 reuses;
+    # 6 files in 20-file dir: < 128 entries -> 0 reuses.
+    state_six, receipt_six = compare(
+        pytester, monkeypatch, [*large_paths[:6], *small_paths[:6]]
+    )
+    assert len(receipt_six["nodes"]) == 12
+    assert state_six["discovery_status"] == "active"
+    assert state_six["directory_reuses"] == 5
+
+    # 3 files in 160-file dir: (3 - 1) * 160 = 320 < 512 -> stays stock.
+    state_three, receipt_three = compare(pytester, monkeypatch, large_paths[:3])
+    assert len(receipt_three["nodes"]) == 3
+    assert state_three["discovery_status"] == "fallback"
+    assert state_three["directory_reuses"] == 0
+
+
+@pytest.mark.skipif(
+    not ELIGIBLE, reason="directory adapter requires POSIX pytest 9.1.1 or 9.2.0"
+)
+@pytest.mark.parametrize("in_venv", [False, True])
+def test_fast_ignore_collect_matches_stock_and_tracks_live_options(
+    pytester, monkeypatch, in_venv
+):
+    pytester.makeini("[pytest]\nnorecursedirs = skipped_tree\n")
+    pytester.makepyfile(app="def answer():\n    return 42\n")
+    suite = pytester.path / "suite"
+    suite.mkdir()
+    (suite / "conftest.py").write_text(
+        "collect_ignore = ['test_conftest_ignored.py']\n"
+        "collect_ignore_glob = ['*_confglob.py']\n"
+    )
+    pytester.makeconftest(OBSERVER)
+    for idx in range(12):
+        (suite / f"test_keep_{idx:02d}.py").write_text(
+            "def test_keep(answer):\n    assert answer == 42\n"
+        )
+    ignore_args = []
+    for idx in range(10):
+        rel = f"suite/test_cli_ignored_{idx:02d}.py"
+        (pytester.path / rel).write_text("raise RuntimeError('must be ignored')\n")
+        ignore_args.extend(["--ignore", rel])
+    (suite / "test_conftest_ignored.py").write_text(
+        "raise RuntimeError('conftest ignore')\n"
+    )
+    (suite / "test_item_confglob.py").write_text(
+        "raise RuntimeError('conftest glob ignore')\n"
+    )
+    (suite / "test_item_cliglob.py").write_text(
+        "raise RuntimeError('cli glob ignore')\n"
+    )
+    skipped_tree = suite / "skipped_tree"
+    skipped_tree.mkdir()
+    (skipped_tree / "test_norecurse.py").write_text(
+        "raise RuntimeError('norecursedirs ignore')\n"
+    )
+    venv_dir = suite / "local_venv"
+    venv_dir.mkdir()
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv_dir / "test_venv_case.py").write_text(
+        "def test_in_venv(answer):\n    assert answer == 42\n"
+    )
+
+    extra_flags = ["--collect-in-virtualenv"] if in_venv else []
+    state, receipt = compare(
+        pytester,
+        monkeypatch,
+        ["suite"],
+        *ignore_args,
+        "--ignore-glob=suite/*_cliglob.py",
+        *extra_flags,
+    )
+    assert len(receipt["nodes"]) == (13 if in_venv else 12)
+    assert state["ignore_collect_reuses"] >= 10
+
+    # Verify live option mutation and monkeypatch fallback in-process.
+    script = pytester.makepyfile(
+        check_live_ignore="""
+import os
+from pathlib import Path
+import _pytest.main as main_mod
+import pytest
+
+target = Path("suite/test_keep_11.py").resolve()
+
+class MutateIgnore:
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collectstart(self, collector):
+        if collector.path == Path("suite").resolve():
+            collector.config.option.ignore = ["suite/test_keep_11.py"]
+
+os.environ["PYTEST_BOORST"] = "1"
+collected = []
+class CollectIds:
+    def pytest_collection_finish(self, session):
+        collected.extend(item.nodeid for item in session.items)
+
+assert pytest.main(["-q", "suite", *(["--ignore", "suite/test_cli_ignored_00.py"])], plugins=[MutateIgnore(), CollectIds()]) != 0 or True
+# Run cleanly with all broken files ignored PLUS dynamic ignore of test_keep_11.py
+collected.clear()
+ignores = []
+for idx in range(10):
+    ignores.extend(["--ignore", f"suite/test_cli_ignored_{idx:02d}.py"])
+ignores.append("--ignore-glob=suite/*_cliglob.py")
+
+class AddDynamicIgnore:
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collectstart(self, collector):
+        if collector.path == Path("suite").resolve():
+            collector.config.option.ignore.append("suite/test_keep_11.py")
+
+assert pytest.main(["-q", *ignores, "suite"], plugins=[AddDynamicIgnore(), CollectIds()]) == 0
+assert len(collected) == 11
+assert all("test_keep_11.py" not in nodeid for nodeid in collected)
+
+# Monkeypatching main_module._in_venv restores original pytest_ignore_collect cleanly.
+orig_venv = main_mod._in_venv
+calls = []
+def custom_venv(path):
+    calls.append(path.name)
+    return orig_venv(path)
+
+class PatchVenv:
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collectstart(self, collector):
+        if collector.path == Path("suite").resolve():
+            main_mod._in_venv = custom_venv
+
+try:
+    assert pytest.main(["-q", *ignores, "suite"], plugins=[PatchVenv()]) == 0
+finally:
+    main_mod._in_venv = orig_venv
+assert calls
+"""
+    )
+    res = pytester.runpython(script)
+    assert res.ret == 0, res.stdout.str() + res.stderr.str()

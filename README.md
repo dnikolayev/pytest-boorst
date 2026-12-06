@@ -79,14 +79,20 @@ native helper may provide little full-run improvement.
 
 On **pytest 9.1.1 and 9.2.0, CPython 3.10–3.14, Linux and macOS**, directory discovery can
 reuse successful reports for directories with at least 32 distinct `.py` files
-passed as plain arguments. Groups may be interleaved across several directories;
-smaller groups retain stock discovery. Selected parent directories must not
-contain one another. This Python optimization avoids recreating every
-sibling collector for each requested file. It needs no native extension and does
-not change the arguments, import unrequested tests, or replace file collection.
+passed as plain arguments, or at least 2 distinct `.py` files inside a large parent
+directory (`>= 128` entries with `(count - 1) * entries >= 512`). Groups may be
+interleaved across several directories; smaller groups retain stock discovery.
+Selected parent directories must not contain one another. On the same supported
+POSIX environments, Boorst also indexes repeated `--ignore` paths as a set and skips
+redundant virtualenv directory probes on regular files inside verified stock
+`pytest_ignore_collect`. These Python optimizations avoid recreating sibling
+collectors or re-normalizing ignore lists for every entry. They need no native
+extension and do not change the arguments, import unrequested tests, or replace file
+collection.
 
 Directory reuse requires verified stock directory methods and discovery/report
-hooks. Custom discovery/report hooks, modified methods, selectors, duplicate paths, symlinks,
+hooks (including verified stock JUnit XML and `pytest-xdist` worker `pytest_collectreport`
+hooks). Custom discovery/report hooks, modified methods, selectors, duplicate paths, symlinks,
 overlapping parent directories, doctest-module mode, last-failed/failed-first modes, and debug
 tracing use stock discovery. Changed hooks, plugins, or collection options stop
 reuse; changed directory metadata invalidates the report. Windows currently uses
@@ -99,6 +105,12 @@ assertion-node locations in Rust batches at module boundaries. Pytest constructs
 the assertion code as usual; batching reduces crossings into the native helper.
 Plugin installation stays on lightweight standby until a module actually needs
 rewriting, avoiding source-compilation overhead when bytecode caches are warm.
+On Linux and macOS under `PYTHONDONTWRITEBYTECODE=1` with local `popen` `pytest-xdist`
+workers (`>= 2` workers and `>= 16` cold candidate test files), workers shard
+pre-warming and share rewritten module code through a session-scoped `0700`
+temporary directory cleaned up when the session ends, without writing `.pyc` files to
+the project tree; modules that raise syntax errors or emit rewrite/parse warnings
+bypass the ephemeral cache so every worker executes stock diagnostics.
 The adapter handles verified fresh-file rewriting through a private rewriter
 subclass. Pytest's global rewriter class and direct `rewrite_asserts` calls retain
 their usual behavior.
@@ -113,7 +125,8 @@ branch coverage arcs. The assertion-pass hook uses stock rewriting; tuple-assert
 warnings flush pending locations before continuing with stock updates. Native
 declines replay stock locations. Other pytest/Python versions retain their existing
 ID/discovery paths and stock assertion rewriting. The summary reports the assertion
-adapter's status and reason, native batches, assertions and fallback batches.
+adapter's status and reason, native batches, assertions, fallback batches, and any
+ephemeral cross-worker cache hits.
 This batching path has no universal speedup guarantee.
 
 These paths use narrowly guarded private pytest methods. The tested compatibility
@@ -285,6 +298,13 @@ alternating full-run pairs on macOS ARM64, CPython 3.14.7 and pytest 9.2.0 measu
 1.3511 s stock versus 1.1450 s enabled on cold cache (15.26% less), 1.8581 s stock
 versus 1.4706 s enabled on cold cache with `--cov --cov-branch` (20.86% less), and
 0.3121 s stock versus 0.3238 s enabled on warm plain cache (11.8 ms difference).
+In 0.1.3 on the same platform, worker-sharded ephemeral caching across a 64-module,
+8,192-assertion cold `PYTHONDONTWRITEBYTECODE=1` workload measured 9.4512 s stock
+versus 2.9730 s enabled with `-n 4` (68.54% less), 15.3361 s stock versus 3.1698 s
+enabled with `-n 8` (79.33% less), and 19.9630 s stock versus 8.5770 s enabled with
+`-n 8 --cov --cov-branch` (57.04% less), while extended directory discovery and
+`--ignore` indexing reduced `-n 4 --junitxml` runs of 64 explicit files in a
+1,024-file directory from 10.5001 s stock to 1.9877 s (81.07% less).
 See [raw evidence and limits](RESULTS.md#assertion-location-batching).
 
 Most ID savings come from the algorithm: the optimized Python comparison took

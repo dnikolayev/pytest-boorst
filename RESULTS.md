@@ -13,7 +13,7 @@ synthetic results. These results do not predict application CI duration.
 | Python-first package with a native extra | Deferred. The universal wheel already installs without Rust and retains Python directory reuse. An extra cannot select another wheel of the same distribution; splitting the native distribution needs installation and full-run evidence. |
 | Linear IDs and directory reuse upstream | Algorithms are relevant. The ID helper already avoids rebuilding the occupied-ID set per collision. Broader directory changes must preserve collector identity and fixture visibility. No upstream change is included. |
 | Replace implementation fingerprints with sample probes | Rejected. A few examples cannot establish arbitrary callback, hidden-ID, strict-ID, or large-batch equivalence. Source verification is retained and runtime code is checked too. Unchanged recognized implementations within pytest 7/8/9 can activate across patch releases. |
-| Explain or retune the 64-ID / 32-file cutoffs | Explained as conservative eligibility bounds. Sparse and dense collisions have different costs; no universal crossover or new cutoff is claimed. |
+| Explain or retune the 64-ID / 32-file cutoffs | Explained as conservative eligibility bounds. Sparse and dense collisions have different costs; no universal crossover or new cutoff is claimed. Version 0.1.3 keeps 32 files for small directories and allows `2..31` explicit sibling files when a bounded directory scan (`<= 512` entries) observes at least 128 entries and `(count - 1) * entries >= 512`. |
 | Attribute stock fallbacks and show largest batches | Implemented. Reasons are counted without repeating ID callbacks; `-v` reports a bounded list of the 10 largest observed batches. Unsupported activation stays unpatched. |
 | Aggregate xdist counters | Implemented. Worker snapshots replace prior snapshots, and totals exclude controller counters. Counts represent actual repeated worker collection. Missing output from crashed workers cannot be counted. |
 | Check discovery guards once per epoch | Rejected. A plugin or collector method can change within the same collection epoch. Live checks preserve stock fallback for those changes. |
@@ -24,6 +24,11 @@ synthetic results. These results do not predict application CI duration.
 | Collect once / partition files under xdist | Deferred. Stock xdist relies on matching worker inventories and numeric item indices. Partitioning would require a scheduler and change collection-hook inputs, rather than being a transparent adapter. |
 | Rewrite `--lf` to failing files | Rejected. Stock already skips unrelated imports in supported cases; stale cached node IDs can make unconditional file narrowing select a different set of tests. |
 | Lazy-load third-party plugins by option use | Rejected as a default. Plugins may supply autouse fixtures or hooks without any command-line flag. Option use cannot establish that a plugin is unnecessary. |
+| Directory reuse in xdist workers and JUnit XML runs | Implemented in 0.1.3. Verifies stock `LogXML.pytest_collectreport` and worker `__channelexec__.WorkerInteractor.pytest_collectreport` (matched by source hash and compiled bytecode against `xdist.remote`), both of which ignore passing collector reports. |
+| Pre-index `--ignore` paths and gate `_in_venv` on directories | Implemented in 0.1.3. Verified stock `pytest_ignore_collect` caches `frozenset(absolutepath(x) for x in excludeopt)` keyed live by `(os.getcwd(), tuple(excludeopt))` and skips `_in_venv` file probes on non-directories. |
+| Ephemeral cross-worker rewritten-bytecode cache under `PYTHONDONTWRITEBYTECODE=1` | Implemented in 0.1.3 for POSIX CPython 3.14 (`pytest 9.1.1` / `9.2.0`) with local `popen` xdist (`>= 2` workers, `>= 16` cold files). Workers pre-warm disjoint shards into a controller-owned `0700` temp directory removed at session teardown; syntax errors and warning-emitting modules bypass caching. |
+| Cache `FixtureManager.getfixtureinfo` or `inspect.signature` | Rejected. Profiling measured `getfixtureinfo` and `_signature_from_callable` at `0.45%–0.48%` of synthetic full runs (`10–11 ms`) and `0.72%–1.21%` of a 2,415-test production-style full run (`177–297 ms`), below the 5% full-run gate. |
+| Further defer or cache `install_native` cold verification | Rejected. Lazy standby in 0.1.2 already avoids verification on warm `.pyc` caches, and cold first-module verification takes `24.53 ms` median (`< 0.5%` of cold multi-module runs). |
 
 The callback-mutation regressions cover both native ASCII and stock Unicode
 paths: the current batch preserves the code a stock frame entered, while the
@@ -72,6 +77,36 @@ line and branch coverage parity), and warm plain runs with lazy standby measured
 0.3121 s stock versus 0.3238 s enabled (11.8 ms difference, zero native batches).
 These short synthetic runs do not predict real-project or CI gains. The
 historical ID/discovery receipts below predate this implementation.
+
+## Version 0.1.3 multi-worker and discovery measurements
+
+Measurements below ran on macOS ARM64, CPython 3.14.7, `pytest 9.2.0`, `pytest-xdist 3.8.0`
+and `pytest-cov 7.1.0` with `PYTHONDONTWRITEBYTECODE=1` and isolated caches. Synthetic
+workloads used five alternating fresh-process pairs; large-directory application-suite
+slices (43 non-database unit modules with 1,252 tests, and an 8-module 231-test slice,
+inside a 3,943-file `tests/` directory) used three alternating fresh-process pairs.
+All comparisons verified matching pass counts, exit codes, and—where coverage was
+enabled—exact `CoverageData` line and branch arc sets.
+
+| Workload (`PYTHONDONTWRITEBYTECODE=1`) | Stock | Boorst 0.1.2 | Boorst 0.1.3 | Change vs Stock (vs 0.1.2) |
+| --- | ---: | ---: | ---: | ---: |
+| 64 modules, 8,192 assertions, `-n 4` (ephemeral sharded cache) | 9.4512 s | 8.1216 s | 2.9730 s | 68.54% less (63.39% less) |
+| 64 modules, 8,192 assertions, `-n 8` (ephemeral sharded cache) | 15.3361 s | 12.9355 s | 3.1698 s | 79.33% less (75.50% less) |
+| 64 modules, 8,192 assertions, `-n 8 --cov --cov-branch` | 19.9630 s | 15.7342 s | 8.5770 s | 57.04% less (45.49% less) |
+| 64 explicit files in 1,024-file dir, `-n 4 --junitxml` | 10.5001 s | 10.8638 s | 1.9877 s | 81.07% less (81.70% less) |
+| 8 explicit files in 1,024-file dir, serial `--junitxml` | 0.6949 s | 0.7360 s | 0.3356 s | 51.71% less (54.40% less) |
+| 8 explicit files in 1,024-file dir, `-n 4 --junitxml` | 1.7107 s | 1.8670 s | 0.8285 s | 51.57% less (55.62% less) |
+| Directory `tests/` (1,024 files, 160 `--ignore`), serial | 9.1712 s | 8.3544 s | 5.4049 s | 41.07% less (35.30% less) |
+| Directory `tests/` (1,024 files, 160 `--ignore`), `-n 4` | 13.9991 s | 14.5337 s | 4.3077 s | 69.23% less (70.36% less) |
+| 8 explicit modules in 3,943-file dir + 160 `--ignore`, serial `--junitxml` | 134.1467 s | 139.3632 s | 8.1111 s | 93.95% less (94.18% less) |
+| 43 explicit modules in 3,943-file dir, `-n 4 --junitxml` | 43.5131 s | 48.2668 s | 13.9073 s | 68.04% less (71.19% less) |
+
+When those same 43 application modules (3,490 assertions) ran in an isolated 43-file
+directory where directory discovery was already small and non-test dependency imports
+dominated collection, `-n 8` measured 27.7753 s stock, 24.3365 s on 0.1.2, and
+24.0497 s on 0.1.3 (13.41% less than stock, 1.18% less than 0.1.2). Ephemeral caching
+accelerates test-module assertion rewriting and compilation; it does not cache
+ordinary application imports when `PYTHONDONTWRITEBYTECODE=1` is set.
 
 ## Non-daemon acceleration experiments
 

@@ -9,6 +9,7 @@ import inspect
 import os
 import sys
 import sysconfig
+import tempfile
 from types import CodeType, FunctionType
 
 import pytest
@@ -19,6 +20,7 @@ except ImportError:
     IdMaker = None
 
 STATE_KEY = pytest.StashKey[dict]() if hasattr(pytest, "StashKey") else None
+RUNTIME_KEY = pytest.StashKey[dict]() if hasattr(pytest, "StashKey") else None
 MIN_IDS = 64
 MAX_REPORTED_BATCHES = 10
 _ORIGINAL = getattr(IdMaker, "make_unique_parameterset_ids", None)
@@ -195,6 +197,7 @@ def pytest_configure(config):
         "largest_batches": [],
     }
     config.stash[STATE_KEY] = state
+    config.stash[RUNTIME_KEY] = {}
     if not _enabled(config):
         return
     from ._assertions import install as install_assertions
@@ -345,6 +348,63 @@ def pytest_sessionstart(session):
     install(session, session.config.stash[STATE_KEY])
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection(session):
+    config = session.config
+    if (
+        STATE_KEY is None
+        or not _enabled(config)
+        or not sys.dont_write_bytecode
+        or not hasattr(config, "workerinput")
+        or sys.platform == "win32"
+        or sys.implementation.name != "cpython"
+        or sys.version_info[:2] != (3, 14)
+        or pytest.__version__ not in {"9.1.1", "9.2.0"}
+        or sysconfig.get_config_var("Py_GIL_DISABLED")
+    ):
+        return
+    from ._assertions import prewarm_worker_shard
+
+    prewarm_worker_shard(session)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    config = node.config
+    if (
+        STATE_KEY is None
+        or RUNTIME_KEY is None
+        or not _enabled(config)
+        or not sys.dont_write_bytecode
+        or sys.platform == "win32"
+        or sys.implementation.name != "cpython"
+        or sys.version_info[:2] != (3, 14)
+        or pytest.__version__ not in {"9.1.1", "9.2.0"}
+        or sysconfig.get_config_var("Py_GIL_DISABLED")
+    ):
+        return
+    spec = getattr(getattr(node, "gateway", None), "spec", None)
+    specs = getattr(getattr(node, "nodemanager", None), "specs", ())
+    if (
+        spec is None
+        or not getattr(spec, "popen", False)
+        or getattr(spec, "chdir", None)
+        or len(specs) < 2
+    ):
+        return
+    runtime = config.stash.setdefault(RUNTIME_KEY, {})
+    cache_dir = runtime.get("ephemeral_pyc_dir")
+    if cache_dir is None:
+        try:
+            temp_dir = tempfile.TemporaryDirectory(prefix="boorst-pyc-")
+        except OSError:
+            return
+        config.add_cleanup(temp_dir.cleanup)
+        runtime["ephemeral_pyc_obj"] = temp_dir
+        cache_dir = runtime["ephemeral_pyc_dir"] = temp_dir.name
+    node.workerinput["boorst_ephemeral_pyc_dir"] = cache_dir
+
+
 def pytest_terminal_summary(terminalreporter, config):
     if STATE_KEY is None:
         return
@@ -381,11 +441,16 @@ def pytest_terminal_summary(terminalreporter, config):
         )
     assertions = state.get("assertions")
     if assertions:
+        cache_note = (
+            f", {assertions['cache_hits']} ephemeral cache hits"
+            if assertions.get("cache_hits")
+            else ""
+        )
         terminalreporter.write_line(
             f"boorst: assertions {assertions['status']} ({assertions['reason']}), "
             f"{assertions['native_batches']} native module batches "
             f"({assertions['assertions']} assertions), "
-            f"{assertions['fallback_batches']} stock batches"
+            f"{assertions['fallback_batches']} stock batches{cache_note}"
         )
 
 
@@ -412,6 +477,12 @@ def pytest_sessionfinish(session):
     config.workeroutput["pytest_boorst"]["directory_reuses"] = state.get(
         "directory_reuses", 0
     )
+    config.workeroutput["pytest_boorst"]["discovery_status"] = state.get(
+        "discovery_status", "fallback"
+    )
+    config.workeroutput["pytest_boorst"]["ignore_collect_reuses"] = state.get(
+        "ignore_collect_reuses", 0
+    )
     if "assertions" in state:
         config.workeroutput["pytest_boorst"]["assertions"] = dict(state["assertions"])
 
@@ -433,8 +504,21 @@ def _summary_state(state):
         return state
     summary = dict(state)
     # Worker collection repeats the suite; report actual worker work separately.
-    for name in ("native_calls", "native_ids", "fallback_calls", "directory_reuses"):
+    for name in (
+        "native_calls",
+        "native_ids",
+        "fallback_calls",
+        "directory_reuses",
+        "ignore_collect_reuses",
+    ):
         summary[name] = sum(worker.get(name, 0) for worker in workers.values())
+    summary["discovery_status"] = (
+        "active"
+        if any(
+            worker.get("discovery_status") == "active" for worker in workers.values()
+        )
+        else "fallback"
+    )
     reasons = summary["fallback_reasons"] = {}
     batches = summary["largest_batches"] = []
     for workerid, worker in workers.items():
@@ -463,8 +547,13 @@ def _summary_state(state):
             else "fallback",
             "reason": "; ".join(sorted({item["reason"] for item in assertions})),
             **{
-                name: sum(item[name] for item in assertions)
-                for name in ("native_batches", "assertions", "fallback_batches")
+                name: sum(item.get(name, 0) for item in assertions)
+                for name in (
+                    "native_batches",
+                    "assertions",
+                    "fallback_batches",
+                    "cache_hits",
+                )
             },
         }
     else:
