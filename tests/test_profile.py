@@ -106,7 +106,7 @@ def test_profile_keeps_guarded_directory_reuse(pytester):
 
     import pytest
 
-    if pytest.__version__ != "9.1.1" or sys.platform == "win32":
+    if pytest.__version__ not in {"9.1.1", "9.2.0"} or sys.platform == "win32":
         pytest.skip("directory reuse validation boundary")
     files = []
     for index in range(32):

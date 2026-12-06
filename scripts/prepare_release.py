@@ -14,7 +14,7 @@ from zipfile import ZipFile
 import tomllib
 
 WHEEL_ARTIFACTS = (
-    "wheel-macos-14-py3.12",
+    "wheel-macos-15-py3.12",
     "wheel-macos-x86_64",
     "wheel-windows-latest-py3.12",
     "wheel-windows-x86",

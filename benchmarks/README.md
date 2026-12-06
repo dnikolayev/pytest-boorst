@@ -93,7 +93,7 @@ authorize default-on activation or broader compatibility claims.
 uv run --no-sync python benchmarks/discovery.py --repeats 3
 ```
 
-This pytest 9.1.1 workload passes 384 separate sibling `.py` files to stock pytest
+This pytest 9.1.1 / 9.2.0 workload passes 384 separate sibling `.py` files to stock pytest
 and enabled Boorst. Each fresh subprocess runs all tests, including a shared
 yield fixture. Every timed run includes the same ordered-ID and phase observer;
 bytecode writes are disabled equally. Mode order alternates between repetitions.
@@ -139,12 +139,14 @@ workload. Raw receipts report exact parity and the reuse count.
 
 ## Assertion-location batches
 
-The 0.1.0 assertion adapter batches generated locations at module boundaries on
-pytest 9.1.1 and GIL-enabled CPython 3.14. Existing alpha ID/discovery
+The assertion adapter batches generated locations at module boundaries on
+pytest 9.1.1 and 9.2.0 with GIL-enabled CPython 3.14 (first introduced for 9.1.1 in
+0.1.0). Existing alpha ID/discovery
 receipts predate this path and must keep their original versions and labels.
 
 ```sh
 uv run --no-sync python benchmarks/assertions.py --repeats 3
+uv run --no-sync python benchmarks/assertions.py --repeats 3 --coverage
 ```
 
 This synthetic full-run comparison uses 32 modules with 4,096 assertions in 256

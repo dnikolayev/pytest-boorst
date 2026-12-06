@@ -20,7 +20,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="boorst-pure-build-") as temporary:
         stage = Path(temporary)
         (stage / "pyproject.toml").write_text(
-            '[build-system]\nrequires = ["uv_build>=0.12.12,<0.13"]\n'
+            '[build-system]\nrequires = ["uv_build>=0.13.13,<0.14"]\n'
             'build-backend = "uv_build"\n\n[project]\n'
             + metadata
             + '\n[tool.uv.build-backend]\nmodule-root = "python"\n',

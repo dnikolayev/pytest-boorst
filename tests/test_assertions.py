@@ -1,5 +1,7 @@
 import ast
 import builtins
+import collections
+import importlib.util
 import json
 import sys
 import threading
@@ -16,7 +18,7 @@ NATIVE_RUNTIME = (
     and sys.version_info[:2] == (3, 14)
     and getattr(sys, "_is_gil_enabled", lambda: True)()
 )
-SUPPORTED = NATIVE_RUNTIME and pytest.__version__ == "9.1.1"
+SUPPORTED = NATIVE_RUNTIME and pytest.__version__ in {"9.1.1", "9.2.0"}
 LOCATIONS = ("lineno", "col_offset", "end_lineno", "end_col_offset")
 STOCK_REWRITE = rewrite._rewrite_test
 SOURCE = b'''"""Example module."""
@@ -25,9 +27,10 @@ from __future__ import annotations
 def check(value):
     assert value != 0, f"value={value}"
     assert (seen := value) == 2
+    assert value == (rebound := seen)
     def inner(other):
         assert other and other + 1 == value
-        assert seen == other
+        assert seen == other and rebound == seen
     class Nested:
         async def check(self, expected):
             assert await compute(expected) == expected, "async"
@@ -456,29 +459,70 @@ def test_helper_modified_before_install_keeps_current_behavior(tmp_path, monkeyp
 
 @pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("name", ["count", "defaultdict"])
+@pytest.mark.parametrize("name", ["count", "secondary"])
 def test_modified_iteration_dependencies_keep_current_behavior(
     tmp_path, monkeypatch, when, name
 ):
     path = tmp_path / "test_dependencies.py"
-    path.write_bytes(b"assert 1 == 1\nassert 2 == 2\n")
-    owner = rewrite.itertools if name == "count" else rewrite
-    original = getattr(owner, name)
+    path.write_bytes(b"assert (x := 1) == 1\nassert x + (y := 2) == 3\n")
+    if name == "count":
+        owner, attr = rewrite.itertools, "count"
+    elif pytest.__version__ == "9.1.1":
+        owner, attr = rewrite, "defaultdict"
+    else:
+        owner, attr = collections, "deque"
+    original = getattr(owner, attr)
     calls = []
 
     def replacement(*args, **kwargs):
-        calls.append((args, kwargs))
+        calls.append((len(args), tuple(sorted(kwargs))))
         return original(*args, **kwargs)
 
     with monkeypatch.context() as changed:
         if when == "before":
-            changed.setattr(owner, name, replacement)
+            changed.setattr(owner, attr, replacement)
         with activated(required=when == "after") as controller:
             if when == "after":
-                changed.setattr(owner, name, replacement)
+                changed.setattr(owner, attr, replacement)
             calls.clear()
             expected, messages = rewritten_file(path)
             expected_calls = calls[:]
+            assert expected_calls
+            calls.clear()
+            actual, actual_messages = rewritten_file(path, rewrite._rewrite_test)
+            assert bytecode(actual) == bytecode(expected)
+            assert actual_messages == messages
+            assert calls == expected_calls
+            assert controller.counts["accepted"] == 0
+
+
+@pytest.mark.skipif(
+    not (NATIVE_RUNTIME and pytest.__version__ == "9.2.0"),
+    reason="source-hash pyc headers require pytest 9.2.0 on CPython 3.14",
+)
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_modified_source_hash_helper_keeps_current_behavior(
+    tmp_path, monkeypatch, when
+):
+    path = tmp_path / "test_source_hash.py"
+    path.write_bytes(b"assert 1 == 1\nassert 2 == 2\n")
+    original = importlib.util.source_hash
+    calls = []
+
+    def replacement(source_bytes):
+        calls.append(len(source_bytes))
+        return original(source_bytes)
+
+    with monkeypatch.context() as changed:
+        if when == "before":
+            changed.setattr(importlib.util, "source_hash", replacement)
+        with activated(required=when == "after") as controller:
+            if when == "after":
+                changed.setattr(importlib.util, "source_hash", replacement)
+            calls.clear()
+            expected, messages = rewritten_file(path)
+            expected_calls = calls[:]
+            assert expected_calls
             calls.clear()
             actual, actual_messages = rewritten_file(path, rewrite._rewrite_test)
             assert bytecode(actual) == bytecode(expected)
@@ -600,13 +644,16 @@ def test_cleanup_preserves_other_replacement_and_allows_reinstallation(monkeypat
     with activated():
         assert rewrite._rewrite_test is not original
     assert rewrite._rewrite_test is original
-    with activated():
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rewrite, "_rewrite_test", original)
+        with activated():
 
-        def replacement(*args):
-            return None
+            def replacement(*args):
+                return None
 
-        monkeypatch.setattr(rewrite, "_rewrite_test", replacement)
-    assert rewrite._rewrite_test is replacement
+            scoped.setattr(rewrite, "_rewrite_test", replacement)
+        assert rewrite._rewrite_test is replacement
+    assert rewrite._rewrite_test is original
 
 
 @pytest.mark.parametrize("pass_hook", [False, True])
@@ -689,6 +736,23 @@ def test_coverage_reports_match_stock(pytester, monkeypatch):
     """
     )
     receipts = []
+    states = []
+    pytester.makeconftest("""
+        import json
+        from pathlib import Path
+        from pytest_boorst import plugin
+        def pytest_sessionfinish(session):
+            state = dict(session.config.stash.get(plugin.STATE_KEY, {}))
+            Path("boorst_cov_state.json").write_text(json.dumps(state))
+    """)
+    pytester.makepyfile(
+        test_second="""
+        from example import choose
+        def test_second():
+            assert choose(True) == 1
+            assert choose(False) == 0
+    """
+    )
     for enabled in (False, True):
         options = ["--boorst"] if enabled else []
         result = pytester.runpytest_subprocess(
@@ -699,12 +763,213 @@ def test_coverage_reports_match_stock(pytester, monkeypatch):
             "pytest_cov.plugin",
             "--cov=example",
             "--cov=test_example",
+            "--cov=test_second",
             "--cov-branch",
             "--cov-report=json",
             *options,
         )
-        result.assert_outcomes(passed=1)
+        result.assert_outcomes(passed=2)
         receipts.append(
             json.loads((pytester.path / "coverage.json").read_text())["files"]
         )
+        states.append(json.loads((pytester.path / "boorst_cov_state.json").read_text()))
     assert receipts[0] == receipts[1]
+    if SUPPORTED:
+        assertions = states[1]["assertions"]
+        assert assertions["status"] == "active"
+        assert assertions["native_batches"] >= 1
+        assert assertions["assertions"] >= 2
+
+
+@pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
+def test_branch_coverage_data_lines_and_arcs_match_stock_with_active_batches(
+    pytester, monkeypatch
+):
+    coverage_mod = pytest.importorskip("coverage")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.delenv("PYTEST_BOORST", raising=False)
+    pytester.makepyfile(
+        subject="""
+        def classify(value):
+            if value > 0:
+                return "positive"
+            if value < 0:
+                return "negative"
+            return "zero"
+    """,
+        test_alpha="""
+        from subject import classify
+        def test_alpha():
+            assert classify(3) == "positive"
+            assert (neg := classify(-2)) == "negative"
+            assert neg != classify(0)
+    """,
+        test_beta="""
+        from subject import classify
+        def test_beta():
+            assert classify(0) == "zero"
+            assert classify(1) == "positive"
+    """,
+    )
+    pytester.makeconftest("""
+        import json
+        from pathlib import Path
+        from pytest_boorst import plugin
+        def pytest_sessionfinish(session):
+            state = dict(session.config.stash.get(plugin.STATE_KEY, {}))
+            Path("cov_arc_state.json").write_text(json.dumps(state))
+    """)
+    driver = pytester.makepyfile(
+        run_cov="""
+        import sys
+        import coverage
+        import pytest
+        mode = sys.argv[1]
+        data_file = f".coverage.{mode}"
+        cov = coverage.Coverage(
+            data_file=data_file,
+            branch=True,
+            source=["subject", "test_alpha", "test_beta"],
+        )
+        cov.start()
+        try:
+            args = ["-q", "test_alpha.py", "test_beta.py"]
+            if mode == "enabled":
+                args = ["-p", "pytest_boorst.plugin", "--boorst", *args]
+            else:
+                args = ["-p", "no:boorst", *args]
+            code = pytest.main(args)
+        finally:
+            cov.stop()
+            cov.save()
+        raise SystemExit(code)
+    """
+    )
+    snapshots = {}
+    for mode in ("stock", "enabled"):
+        res = pytester.run(sys.executable, str(driver), mode)
+        assert res.ret == 0, res.stdout.str() + res.stderr.str()
+        data = coverage_mod.CoverageData(
+            basename=str(pytester.path / f".coverage.{mode}")
+        )
+        data.read()
+        measured = sorted(data.measured_files())
+        assert len(measured) == 3
+        snapshots[mode] = {
+            filename: (
+                sorted(data.lines(filename) or ()),
+                sorted(data.arcs(filename) or ()),
+            )
+            for filename in measured
+        }
+    assert snapshots["enabled"] == snapshots["stock"]
+    state = json.loads((pytester.path / "cov_arc_state.json").read_text())
+    assert state["assertions"]["status"] == "active"
+    assert state["assertions"]["native_batches"] >= 1
+    assert state["assertions"]["assertions"] >= 2
+
+
+@pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "debugger",
+        "profiler",
+        "custom_name",
+        "global_line",
+        "local_rewrite_events",
+        "local_visit_assert_events",
+        "local_run_events",
+    ],
+)
+def test_non_coverage_monitoring_falls_back_to_stock(tmp_path, when, kind):
+    monitoring = sys.monitoring
+    events = monitoring.events
+    tool_id = {
+        "debugger": monitoring.DEBUGGER_ID,
+        "profiler": monitoring.PROFILER_ID,
+    }.get(kind, monitoring.COVERAGE_ID)
+    if monitoring.get_tool(tool_id) is not None:
+        pytest.skip(f"monitoring tool {tool_id} already active in test runner")
+    tool_name = "custom-monitor" if kind == "custom_name" else "coverage.py"
+    path = tmp_path / "test_monitored.py"
+    path.write_bytes(b"assert 1 == 1\nassert 2 == 2\n")
+    expected, messages = rewritten_file(path)
+    local_target = {
+        "local_rewrite_events": STOCK_REWRITE.__code__,
+        "local_visit_assert_events": rewrite.AssertionRewriter.visit_Assert.__code__,
+        "local_run_events": rewrite.AssertionRewriter.run.__code__,
+    }.get(kind)
+
+    def start_tool():
+        monitoring.use_tool_id(tool_id, tool_name)
+        if kind == "global_line":
+            monitoring.set_events(tool_id, events.PY_START | events.LINE)
+        else:
+            monitoring.set_events(tool_id, events.PY_START)
+        if local_target is not None:
+            monitoring.set_local_events(tool_id, local_target, events.LINE)
+
+    def stop_tool():
+        if monitoring.get_tool(tool_id) == tool_name:
+            if local_target is not None:
+                monitoring.set_local_events(tool_id, local_target, 0)
+            monitoring.set_events(tool_id, 0)
+            monitoring.free_tool_id(tool_id)
+
+    try:
+        if when == "before":
+            start_tool()
+        with activated(required=when == "after") as controller:
+            if when == "before":
+                assert not controller.active
+                assert rewrite._rewrite_test is STOCK_REWRITE
+            else:
+                start_tool()
+            actual, actual_messages = rewritten_file(path, rewrite._rewrite_test)
+            assert actual_messages == messages
+            assert bytecode(actual) == bytecode(expected)
+            assert controller.counts["accepted"] == 0
+    finally:
+        stop_tool()
+
+
+@pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
+def test_lazy_plugin_install_skips_plan_when_bytecode_cache_is_warm(
+    pytester, monkeypatch
+):
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    pytester.makepyfile(test_warm="def test_warm():\n    assert 3 + 4 == 7\n")
+    warmup = pytester.runpytest_subprocess("-q", "test_warm.py")
+    warmup.assert_outcomes(passed=1)
+    script = pytester.makepyfile(
+        check_warm="""
+        import pytest
+        from pytest_boorst import _assertions, plugin
+
+        calls = []
+        original_make_plan = _assertions.make_plan
+        def fail_if_called(native):
+            calls.append(True)
+            return original_make_plan(native)
+        _assertions.make_plan = fail_if_called
+
+        observed = {}
+        class Observe:
+            def pytest_sessionfinish(self, session):
+                observed.update(session.config.stash[plugin.STATE_KEY]["assertions"])
+
+        assert pytest.main(
+            ["-q", "-p", "pytest_boorst.plugin", "--boorst", "test_warm.py"],
+            plugins=[Observe()],
+        ) == 0
+        assert calls == []
+        assert observed["status"] == "active"
+        assert observed["native_batches"] == 0
+    """
+    )
+    result = pytester.runpython(script)
+    assert result.ret == 0, result.stdout.str() + result.stderr.str()

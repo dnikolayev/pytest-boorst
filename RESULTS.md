@@ -34,15 +34,20 @@ coverage. GitHub CI supplies the full interpreter/platform validation gate.
 ## Assertion-location batching
 
 Version 0.1.0 adds module-batched location updates to verified fresh-file assertion
-rewriting on pytest 9.1.1 and GIL-enabled CPython 3.14. A private rewriter subclass
-retains pytest's generated assertion code and batches location updates at module
-boundaries. The native helper validates supported AST types,
+rewriting on pytest 9.1.1 and GIL-enabled CPython 3.14, and version 0.1.2 extends
+this path to pytest 9.2.0 (including checked-hash `.pyc` headers and operand walrus
+rewriting), defers full source/schema verification until the first rewritten module,
+and permits `coverage.py` on `sys.monitoring.COVERAGE_ID` when only `PY_START` is
+enabled globally and rewriter/AST code objects have no local monitoring events.
+A private rewriter subclass retains pytest's generated assertion code and batches
+location updates at module boundaries. The native helper validates supported AST types,
 metadata and coordinates before applying writes. A decline replays stock updates.
 
 Other pytest/Python versions retain existing ID/discovery behavior and stock
-assertion rewriting. Modified methods or AST metadata, tracing/profiling/monitoring,
-unsupported configuration, missing native helpers and the assertion-pass hook use
-stock rewriting. Tuple-assertion warnings flush pending locations before continuing
+assertion rewriting. Modified methods or AST metadata, `sys.settrace` or
+`sys.setprofile` instrumentation, non-coverage `sys.monitoring` tools, local
+monitoring events on rewriter/AST helpers, unsupported configuration, missing native
+helpers and the assertion-pass hook use stock rewriting. Tuple-assertion warnings flush pending locations before continuing
 with stock updates. Direct `rewrite_asserts` calls retain stock behavior.
 
 Five alternating fresh-process pairs on macOS ARM64, CPython 3.14.7 and pytest
@@ -58,8 +63,14 @@ exit codes.
 The cold run used 32 native module batches; the warm run used none. Adapter
 verification has a startup cost even when cached bytecode avoids rewriting.
 [Raw samples and candidate source hashes](benchmarks/results/assertion-batches-local.json)
-identify the measured 0.1.0 candidate implementation. These short synthetic runs
-do not predict real-project or CI gains. The
+identify the measured 0.1.0 candidate implementation. In 0.1.2 on macOS ARM64,
+CPython 3.14.7 and pytest 9.2.0 across five alternating pairs of the same 32-module,
+4,096-assertion workload, cold plain runs measured 1.3511 s stock versus 1.1450 s
+enabled (15.26% less, 32 native batches), cold `--cov --cov-branch` runs measured
+1.8581 s stock versus 1.4706 s enabled (20.86% less, 32 native batches, with exact
+line and branch coverage parity), and warm plain runs with lazy standby measured
+0.3121 s stock versus 0.3238 s enabled (11.8 ms difference, zero native batches).
+These short synthetic runs do not predict real-project or CI gains. The
 historical ID/discovery receipts below predate this implementation.
 
 ## Non-daemon acceleration experiments

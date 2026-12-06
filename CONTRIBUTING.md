@@ -9,7 +9,7 @@ needs differential coverage against stock pytest and a benchmark comparing the
 stock implementation, an optimized Python implementation, and the native helper.
 Confirm that native code was actually exercised and include control workloads.
 Assertion-location changes must also compare generated AST locations, failures and
-fallback behavior. The module-batching path initially supports pytest 9.1.1 on
+fallback behavior. The module-batching path supports pytest 9.1.1 and 9.2.0 on
 GIL-enabled CPython 3.14; retain stock rewriting on other runtimes and modified ASTs.
 
 Keep examples synthetic. Publish only sanitized, reproducible benchmark evidence;
