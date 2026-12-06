@@ -7,6 +7,7 @@ import sys
 import threading
 import warnings
 from contextlib import contextmanager
+from pathlib import Path
 from types import CodeType, FunctionType
 
 import pytest
@@ -659,12 +660,14 @@ def test_cleanup_preserves_other_replacement_and_allows_reinstallation(monkeypat
 @pytest.mark.parametrize("pass_hook", [False, True])
 def test_plugin_activation_and_assertion_pass_hook(pytester, monkeypatch, pass_hook):
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.delenv("PYTEST_BOORST", raising=False)
     pytester.makeini(f"[pytest]\nenable_assertion_pass_hook = {str(pass_hook).lower()}")
     pytester.makeconftest("""
         import json
         from pathlib import Path
+        import pytest
         from pytest_boorst import plugin
         events = []
         def pytest_assertion_pass(item, lineno, orig, expl):
@@ -717,6 +720,7 @@ def test_repeated_pytest_main_restores_original_rewriter(pytester, monkeypatch):
 def test_coverage_reports_match_stock(pytester, monkeypatch):
     pytest.importorskip("pytest_cov")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.delenv("PYTEST_BOORST", raising=False)
     pytester.makepyfile(
@@ -740,6 +744,7 @@ def test_coverage_reports_match_stock(pytester, monkeypatch):
     pytester.makeconftest("""
         import json
         from pathlib import Path
+        import pytest
         from pytest_boorst import plugin
         def pytest_sessionfinish(session):
             state = dict(session.config.stash.get(plugin.STATE_KEY, {}))
@@ -787,6 +792,7 @@ def test_branch_coverage_data_lines_and_arcs_match_stock_with_active_batches(
 ):
     coverage_mod = pytest.importorskip("coverage")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.delenv("PYTEST_BOORST", raising=False)
     pytester.makepyfile(
@@ -815,6 +821,7 @@ def test_branch_coverage_data_lines_and_arcs_match_stock_with_active_batches(
     pytester.makeconftest("""
         import json
         from pathlib import Path
+        import pytest
         from pytest_boorst import plugin
         def pytest_sessionfinish(session):
             state = dict(session.config.stash.get(plugin.STATE_KEY, {}))
@@ -973,3 +980,260 @@ def test_lazy_plugin_install_skips_plan_when_bytecode_cache_is_warm(
     )
     result = pytester.runpython(script)
     assert result.ret == 0, result.stdout.str() + result.stderr.str()
+
+
+@pytest.mark.skipif(
+    not SUPPORTED or sys.platform == "win32",
+    reason="ephemeral POSIX assertion cache boundary",
+)
+def test_ephemeral_dir_validation_rejects_symlinks_and_open_permissions(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    private_dir = tmp_path / "private_cache"
+    private_dir.mkdir(mode=0o700)
+    private_dir.chmod(0o700)
+    assert _assertions._valid_ephemeral_dir(str(private_dir))
+
+    open_dir = tmp_path / "open_cache"
+    open_dir.mkdir(mode=0o755)
+    open_dir.chmod(0o755)
+    assert not _assertions._valid_ephemeral_dir(str(open_dir))
+
+    link_dir = tmp_path / "link_cache"
+    link_dir.symlink_to(private_dir)
+    assert not _assertions._valid_ephemeral_dir(str(link_dir))
+
+
+@pytest.mark.skipif(
+    not SUPPORTED or sys.platform == "win32",
+    reason="ephemeral POSIX assertion cache boundary",
+)
+def test_xdist_ephemeral_bytecode_cache_preserves_coverage_and_cleans_up(
+    pytester, monkeypatch
+):
+    pytest.importorskip("xdist")
+    pytest.importorskip("pytest_cov")
+    coverage_mod = pytest.importorskip("coverage")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.delenv("PYTEST_BOORST", raising=False)
+    pytester.makepyfile(
+        subject="""
+        def evaluate(a, b):
+            if a > b:
+                return {"delta": a - b, "sign": 1}
+            if a < b:
+                return {"delta": b - a, "sign": -1}
+            return {"delta": 0, "sign": 0}
+    """
+    )
+    files = {}
+    for idx in range(18):
+        files[f"test_shard_{idx:02d}"] = f"""
+        import pytest
+        from subject import evaluate
+
+        def test_branch_cases_{idx:02d}():
+            pos = evaluate({idx + 5}, {idx + 2})
+            neg = evaluate({idx + 1}, {idx + 4})
+            zero = evaluate({idx}, {idx})
+            assert pos["delta"] == 3 and pos["sign"] == 1
+            assert neg["delta"] == 3 and neg["sign"] == -1
+            assert zero["delta"] == 0 and zero["sign"] == 0
+            with pytest.raises(AssertionError, match="assert -1 == 99"):
+                assert neg["sign"] == 99
+        """
+    pytester.makepyfile(**files)
+    pytester.makeconftest(
+        """
+        import json
+        import os
+        import stat
+        from pathlib import Path
+        import pytest
+        from pytest_boorst import plugin
+
+        @pytest.hookimpl(trylast=True)
+        def pytest_sessionfinish(session):
+            if hasattr(session.config, "workerinput"):
+                cache_dir = session.config.workerinput.get("boorst_ephemeral_pyc_dir")
+                if cache_dir:
+                    info = os.lstat(cache_dir)
+                    assert stat.S_ISDIR(info.st_mode)
+                    assert (info.st_mode & 0o077) == 0
+                return
+            raw = session.config.stash.get(plugin.STATE_KEY, None)
+            runtime = (
+                session.config.stash.get(plugin.RUNTIME_KEY, {})
+                if plugin.RUNTIME_KEY is not None
+                else {}
+            )
+            summary = plugin._summary_state(dict(raw)) if raw is not None else None
+            Path("xdist_summary.json").write_text(
+                json.dumps(
+                    {
+                        "summary": summary,
+                        "ephemeral_dir": runtime.get("ephemeral_pyc_dir"),
+                    }
+                )
+            )
+    """
+    )
+    cov_snapshots = {}
+    for mode in ("stock", "enabled"):
+        cov_file = pytester.path / f".coverage.{mode}"
+        monkeypatch.setenv("COVERAGE_FILE", str(cov_file))
+        extra = (
+            ["-p", "pytest_boorst.plugin", "--boorst"]
+            if mode == "enabled"
+            else ["-p", "no:boorst"]
+        )
+        res = pytester.runpytest_subprocess(
+            "-q",
+            "-p",
+            "xdist.plugin",
+            "-p",
+            "pytest_cov.plugin",
+            "-n",
+            "2",
+            "--cov=subject",
+            "--cov=.",
+            "--cov-branch",
+            *extra,
+        )
+        res.assert_outcomes(passed=18)
+        assert not (pytester.path / "__pycache__").exists()
+        data = coverage_mod.CoverageData(basename=str(cov_file))
+        data.read()
+        cov_snapshots[mode] = {
+            Path(fname).name: (
+                sorted(data.lines(fname) or ()),
+                sorted(data.arcs(fname) or ()),
+            )
+            for fname in sorted(data.measured_files())
+            if Path(fname).parent.resolve() == pytester.path.resolve()
+            and Path(fname).name != "conftest.py"
+        }
+    assert len(cov_snapshots["stock"]) == 19
+    assert cov_snapshots["enabled"] == cov_snapshots["stock"]
+
+    payload = json.loads((pytester.path / "xdist_summary.json").read_text())
+    ephemeral_dir = payload["ephemeral_dir"]
+    assert ephemeral_dir is not None
+    assert not Path(ephemeral_dir).exists()
+    assertions = payload["summary"]["assertions"]
+    assert assertions["status"] == "active"
+    assert 18 <= assertions["native_batches"] < 36
+    assert assertions["cache_hits"] >= 18
+    assert assertions["fallback_batches"] == 0
+
+
+@pytest.mark.skipif(
+    not SUPPORTED or sys.platform == "win32",
+    reason="ephemeral POSIX assertion cache boundary",
+)
+def test_xdist_ephemeral_cache_gates_small_suites_and_preserves_warnings_and_errors(
+    pytester, monkeypatch
+):
+    pytest.importorskip("xdist")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.delenv("PYTEST_BOORST", raising=False)
+    pytester.makeconftest(
+        """
+        import json
+        from pathlib import Path
+        import pytest
+        from pytest_boorst import plugin
+
+        worker_warnings = []
+
+        @pytest.hookimpl
+        def pytest_warning_recorded(warning_message):
+            worker_warnings.append(str(warning_message.message))
+
+        @pytest.hookimpl(trylast=True)
+        def pytest_sessionfinish(session):
+            if hasattr(session.config, "workerinput"):
+                wid = session.config.workerinput["workerid"]
+                Path(f"worker_warnings_{wid}.json").write_text(
+                    json.dumps(worker_warnings)
+                )
+                return
+            raw = session.config.stash.get(plugin.STATE_KEY, None)
+            summary = plugin._summary_state(dict(raw)) if raw is not None else None
+            Path("summary.json").write_text(json.dumps(summary))
+    """
+    )
+    # 1. Small suite (< 16 cold files, even with 16 ignored vendor files): gate stays off.
+    small_files = {
+        f"test_small_{i:02d}": f"def test_s_{i}():\n    assert {i + 1} > 0\n"
+        for i in range(4)
+    }
+    pytester.makepyfile(**small_files)
+    vendor_dir = pytester.path / "vendor"
+    vendor_dir.mkdir()
+    for i in range(16):
+        (vendor_dir / f"test_vendor_{i:02d}.py").write_text(
+            "def test_v():\n    assert 1 == 1\n"
+        )
+    small_res = pytester.runpytest_subprocess(
+        "-q",
+        "-p",
+        "xdist.plugin",
+        "-p",
+        "pytest_boorst.plugin",
+        "-n",
+        "2",
+        "--ignore-glob=vendor/*",
+        "--boorst",
+    )
+    small_res.assert_outcomes(passed=4)
+    small_summary = json.loads((pytester.path / "summary.json").read_text())
+    assert small_summary["assertions"]["cache_hits"] == 0
+
+    # 2. >= 16 cold files including tuple-assert warning and syntax error:
+    # clean files hit ephemeral cache while warning/broken files execute live on every worker.
+    more_files = {
+        f"test_bulk_{i:02d}": f"def test_b_{i}():\n    assert {i + 2} == {i} + 2\n"
+        for i in range(16)
+    }
+    more_files["test_tuple_warn"] = "def test_tw():\n    assert (1, 2)\n"
+    pytester.makepyfile(**more_files)
+    (pytester.path / "test_broken_syntax.py").write_text("def broken(:\n    pass\n")
+
+    codes = []
+    worker_warning_sets = []
+    for enabled in (False, True):
+        for wid in ("gw0", "gw1"):
+            (pytester.path / f"worker_warnings_{wid}.json").unlink(missing_ok=True)
+        extra = (
+            ["-p", "pytest_boorst.plugin", "--boorst"]
+            if enabled
+            else ["-p", "no:boorst"]
+        )
+        run = pytester.runpytest_subprocess(
+            "-p",
+            "xdist.plugin",
+            "-n",
+            "2",
+            "--ignore-glob=vendor/*",
+            "--continue-on-collection-errors",
+            *extra,
+        )
+        codes.append(int(run.ret))
+        out = run.stdout.str()
+        assert "SyntaxError" in out
+        per_worker = {}
+        for wid in ("gw0", "gw1"):
+            msgs = json.loads(
+                (pytester.path / f"worker_warnings_{wid}.json").read_text()
+            )
+            per_worker[wid] = [m for m in msgs if "assertion is always true" in m]
+            assert len(per_worker[wid]) == 1
+        worker_warning_sets.append(per_worker)
+    assert codes[0] == codes[1] != 0
+    assert worker_warning_sets[0] == worker_warning_sets[1]
+    large_summary = json.loads((pytester.path / "summary.json").read_text())
+    assert large_summary["assertions"]["cache_hits"] >= 20

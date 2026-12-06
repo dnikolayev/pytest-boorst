@@ -4,16 +4,28 @@ import _imp
 import ast
 import builtins
 import collections
+import fnmatch
 import gc
 import hashlib
 import importlib
 import importlib.util
 import inspect
 import itertools
+import marshal
+import os
+import stat
+import struct
 import sys
 import textwrap
 import threading
+import warnings
 from collections import defaultdict, deque
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 from types import (
     BuiltinFunctionType,
     CodeType,
@@ -37,6 +49,27 @@ _COVERAGE_ID = getattr(getattr(sys, "monitoring", None), "COVERAGE_ID", 1)
 _PY_START = getattr(
     getattr(getattr(sys, "monitoring", None), "events", None), "PY_START", 1
 )
+MIN_EPHEMERAL_COLD_FILES = 16
+MAX_PREWARM_FILES = 4096
+
+
+def _valid_ephemeral_dir(path):
+    if (
+        fcntl is None
+        or not sys.dont_write_bytecode
+        or type(path) is not str
+        or not hasattr(os, "getuid")
+    ):
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and (info.st_mode & 0o077) == 0
+        and info.st_uid == os.getuid()
+    )
 
 
 def make_plan(native):
@@ -357,9 +390,15 @@ class Controller:
         self.reason = "unsupported assertion runtime"
         self.original = self.replacement = None
         self.counts = dict(
-            attempted=0, accepted=0, guard_fallback=0, native_fallback=0, assertions=0
+            attempted=0,
+            accepted=0,
+            guard_fallback=0,
+            native_fallback=0,
+            assertions=0,
+            cache_hits=0,
         )
         self.state = state
+        self.prewarm = None
 
     def stats(self):
         return dict(active=self.active, reason=self.reason, **self.counts)
@@ -373,6 +412,7 @@ class Controller:
                 assertions=self.counts["assertions"],
                 fallback_batches=self.counts["guard_fallback"]
                 + self.counts["native_fallback"],
+                cache_hits=self.counts["cache_hits"],
             )
 
     def restore(self):
@@ -709,6 +749,66 @@ def install_native(native, config=None, *, state=None):
         def current_builtin(namespace, builtin_namespace, name):
             return namespace[name] if name in namespace else builtin_namespace[name]
 
+        from .plugin import RUNTIME_KEY
+
+        runtime = (
+            config.stash.setdefault(RUNTIME_KEY, {})
+            if config is not None and RUNTIME_KEY is not None
+            else {}
+        )
+        workerinput = getattr(config, "workerinput", None)
+        raw_ephemeral = (
+            workerinput.get("boorst_ephemeral_pyc_dir")
+            if type(workerinput) is dict
+            else None
+        )
+        ephemeral_dir = raw_ephemeral if _valid_ephemeral_dir(raw_ephemeral) else None
+
+        def cache_key(filename, source):
+            digest = hashlib.sha256()
+            digest.update(importlib.util.MAGIC_NUMBER)
+            digest.update(b"\0")
+            digest.update(pytest.__version__.encode())
+            digest.update(b"\0")
+            digest.update(bytes([sys.flags.optimize]))
+            digest.update(b"\0")
+            digest.update(os.fsencode(filename))
+            digest.update(b"\0")
+            digest.update(hashlib.sha256(source).digest())
+            return digest.hexdigest()
+
+        def read_cached_code(cache_path):
+            try:
+                info = os.lstat(cache_path)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    return None
+                with open(cache_path, "rb") as fp:
+                    data = fp.read()
+                code = marshal.loads(data)
+            except Exception:
+                return None
+            return code if type(code) is CodeType else None
+
+        def write_cached_code(cache_path, code):
+            tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+            try:
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as fp:
+                        fp.write(marshal.dumps(code))
+                except BaseException:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+                os.replace(tmp_path, cache_path)
+            except OSError:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
         def rewrite_test(fn, current_config):
             scoped = current_config is config
             if not scoped or not eligible():
@@ -731,6 +831,37 @@ def install_native(native, config=None, *, state=None):
                 and type(filename) is str
                 and eligible()
             )
+            if (
+                ephemeral_dir is not None
+                and runtime.get("ephemeral_enabled", False)
+                and trusted
+            ):
+                key = cache_key(filename, source)
+                cache_path = os.path.join(ephemeral_dir, f"{key}.pyc")
+                cached_code = read_cached_code(cache_path)
+                if cached_code is None:
+                    lock_path = os.path.join(ephemeral_dir, f"{key}.lock")
+                    lock_fd = None
+                    try:
+                        lock_fd = os.open(
+                            lock_path,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        )
+                        fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                        cached_code = read_cached_code(cache_path)
+                    except OSError:
+                        cached_code = None
+                    finally:
+                        if lock_fd is not None:
+                            try:
+                                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                            os.close(lock_fd)
+                if cached_code is not None:
+                    controller.counts["cache_hits"] += 1
+                    controller._report()
+                    return stamp, cached_code
             tree = namespace["ast"].parse(source, filename=filename)
             if not trusted or not eligible():
                 controller.counts["guard_fallback"] += 1
@@ -758,6 +889,80 @@ def install_native(native, config=None, *, state=None):
                 tree, filename, "exec", dont_inherit=True
             )
             return stamp, code
+
+        def prewarm_file(fn):
+            if ephemeral_dir is None or not eligible():
+                return
+            try:
+                if not stat.S_ISREG(os.stat(fn).st_mode):
+                    return
+                source = fn.read_bytes()
+            except OSError:
+                return
+            namespace, builtin_namespace = original.__globals__, original.__builtins__
+            filename = current_builtin(namespace, builtin_namespace, "str")(fn)
+            if type(source) is not bytes or type(filename) is not str:
+                return
+            key = cache_key(filename, source)
+            cache_path = os.path.join(ephemeral_dir, f"{key}.pyc")
+            if os.path.exists(cache_path):
+                return
+            lock_path = os.path.join(ephemeral_dir, f"{key}.lock")
+            lock_fd = None
+            try:
+                lock_fd = os.open(
+                    lock_path,
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return
+                if os.path.exists(cache_path) or not eligible():
+                    return
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    tree = namespace["ast"].parse(source, filename=filename)
+                    writer = rewriter_type(filename, config, source)
+                    if (
+                        type(writer.enable_assertion_pass_hook) is not bool
+                        or writer.enable_assertion_pass_hook
+                    ):
+                        return
+                    writer.__class__ = BatchedRewriter
+                    writer._boorst_location_batches = []
+                    try:
+                        original_run(writer, tree)
+                    finally:
+                        batches = writer._boorst_location_batches
+                        del writer._boorst_location_batches
+                    if caught or writer.__class__ is not BatchedRewriter:
+                        return
+                    if batches and not plan.fill_batches(batches):
+                        return
+                    code = current_builtin(namespace, builtin_namespace, "compile")(
+                        tree, filename, "exec", dont_inherit=True
+                    )
+                if caught or not eligible():
+                    return
+                if batches:
+                    controller.counts["attempted"] += 1
+                    controller.counts["accepted"] += 1
+                    controller.counts["assertions"] += len(batches)
+                    controller._report()
+                write_cached_code(cache_path, code)
+            except Exception:
+                return
+            finally:
+                if lock_fd is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lock_fd)
+
+        controller.prewarm = prewarm_file
 
         # Keep the verified stock entry binding in its guard; our wrapper owns it now.
         bindings.remove((rewrite, "_rewrite_test", original))
@@ -791,6 +996,7 @@ def install(config, state):
         native_batches=0,
         assertions=0,
         fallback_batches=0,
+        cache_hits=0,
     )
     if (
         sys.implementation.name != "cpython"
@@ -821,10 +1027,10 @@ def install(config, state):
     controller = None
     declined = False
 
-    def lazy_rewrite(fn, current_config):
+    def ensure_controller():
         nonlocal controller, declined
         if declined:
-            return original(fn, current_config)
+            return None
         if controller is None:
             if vars(rewrite).get("_rewrite_test") is not lazy_rewrite:
                 declined = True
@@ -835,13 +1041,19 @@ def install(config, state):
                         "could not be verified"
                     ),
                 )
-                return original(fn, current_config)
+                return None
             rewrite._rewrite_test = original
             controller = install_native(native, config, state=details)
             if not controller.active:
                 declined = True
-                return original(fn, current_config)
-        return controller.replacement(fn, current_config)
+                return None
+        return controller
+
+    def lazy_rewrite(fn, current_config):
+        active = ensure_controller()
+        if active is None:
+            return original(fn, current_config)
+        return active.replacement(fn, current_config)
 
     def restore():
         if controller is not None:
@@ -849,10 +1061,172 @@ def install(config, state):
         elif vars(rewrite).get("_rewrite_test") is lazy_rewrite:
             rewrite._rewrite_test = original
 
+    from .plugin import RUNTIME_KEY
+
     details.update(
         status="active",
         reason="assertion location batching standby",
     )
+    if RUNTIME_KEY is not None:
+        config.stash.setdefault(RUNTIME_KEY, {})["ensure_assertion_controller"] = (
+            ensure_controller
+        )
     rewrite._rewrite_test = lazy_rewrite
     config.add_cleanup(restore)
     return lazy_rewrite
+
+
+def _has_valid_pytest_pyc(fn: Path, *, use_source_hash: bool) -> bool:
+    cache_dir = rewrite.get_cache_dir(fn)
+    pyc = cache_dir / (fn.name[:-3] + rewrite.PYC_TAIL)
+    try:
+        with open(pyc, "rb") as fp:
+            header = fp.read(16)
+        if len(header) != 16 or header[:4] != importlib.util.MAGIC_NUMBER:
+            return False
+        if use_source_hash:
+            if header[4:8] != b"\x03\x00\x00\x00":
+                return False
+            source_hash = importlib.util.source_hash(fn.read_bytes())
+            return source_hash[:8] == header[8:16]
+        if header[4:8] != b"\x00\x00\x00\x00":
+            return False
+        info = os.stat(fn)
+        expected = struct.pack(
+            "<II", int(info.st_mtime) & 0xFFFFFFFF, info.st_size & 0xFFFFFFFF
+        )
+        return header[8:16] == expected
+    except OSError:
+        return False
+
+
+def prewarm_worker_shard(session) -> None:
+    config = session.config
+    spec = fingerprints.VERSIONS.get(pytest.__version__)
+    if spec is None or not sys.dont_write_bytecode:
+        return
+    workerinput = getattr(config, "workerinput", None)
+    if type(workerinput) is not dict:
+        return
+    ephemeral_dir = workerinput.get("boorst_ephemeral_pyc_dir")
+    workerid = workerinput.get("workerid", "")
+    workercount = workerinput.get("workercount", 1)
+    if (
+        not _valid_ephemeral_dir(ephemeral_dir)
+        or type(workerid) is not str
+        or not workerid.startswith("gw")
+        or not workerid[2:].isdigit()
+        or type(workercount) is not int
+        or workercount < 2
+    ):
+        return
+    from .plugin import RUNTIME_KEY
+
+    if RUNTIME_KEY is None:
+        return
+    runtime = config.stash.setdefault(RUNTIME_KEY, {})
+    ensure = runtime.get("ensure_assertion_controller")
+    if ensure is None:
+        return
+    worker_index = int(workerid[2:])
+    use_source_hash = spec["source_hash"]
+    try:
+        patterns = tuple(config.getini("python_files") or ("test_*.py", "*_test.py"))
+        norecurse = frozenset(config.getini("norecursedirs") or ())
+        ignored = frozenset(
+            rewrite.absolutepath(p) for p in (config.getoption("ignore") or ())
+        )
+        ignore_globs = tuple(
+            str(rewrite.absolutepath(p))
+            for p in (config.getoption("ignore_glob") or ())
+        )
+        rootpath = getattr(config, "rootpath", None)
+        candidates: list[Path] = []
+        seen: set[Path] = set()
+
+        def is_glob_ignored(path: Path) -> bool:
+            if not ignore_globs:
+                return False
+            path_str = str(path)
+            return any(fnmatch.fnmatch(path_str, pat) for pat in ignore_globs)
+
+        def add_candidate(path: Path) -> None:
+            if path not in ignored and path not in seen:
+                seen.add(path)
+                candidates.append(path)
+
+        for raw_arg in config.args:
+            target = rewrite.absolutepath(raw_arg.split("::", 1)[0])
+            if target in ignored:
+                continue
+            if target.suffix == ".py" and target.is_file():
+                ancestors = [target.parent]
+                for anc in target.parent.parents:
+                    if (
+                        rootpath is not None
+                        and anc != rootpath
+                        and rootpath not in anc.parents
+                    ):
+                        break
+                    ancestors.append(anc)
+                for anc in reversed(ancestors):
+                    conf = anc / "conftest.py"
+                    if conf not in seen and conf.is_file():
+                        add_candidate(conf)
+                add_candidate(target)
+            elif target.is_dir():
+                for root, dirs, files in os.walk(target):
+                    root_path = Path(root)
+                    dirs[:] = sorted(
+                        d
+                        for d in dirs
+                        if d != "__pycache__"
+                        and d not in norecurse
+                        and (root_path / d) not in ignored
+                        and not is_glob_ignored(root_path / d)
+                    )
+                    for name in sorted(files):
+                        candidate_path = root_path / name
+                        if is_glob_ignored(candidate_path):
+                            continue
+                        if name == "conftest.py" or (
+                            name.endswith(".py")
+                            and any(
+                                rewrite.fnmatch_ex(pat, candidate_path)
+                                for pat in patterns
+                            )
+                        ):
+                            if candidate_path.is_file():
+                                add_candidate(candidate_path)
+                            if len(candidates) >= MAX_PREWARM_FILES:
+                                break
+                    if len(candidates) >= MAX_PREWARM_FILES:
+                        break
+            if len(candidates) >= MAX_PREWARM_FILES:
+                break
+        cold_candidates = [
+            fn
+            for fn in candidates
+            if not _has_valid_pytest_pyc(fn, use_source_hash=use_source_hash)
+        ]
+        if len(cold_candidates) < MIN_EPHEMERAL_COLD_FILES:
+            runtime["ephemeral_enabled"] = False
+            return
+        controller = ensure()
+        if (
+            controller is None
+            or not controller.active
+            or controller.prewarm is None
+            or type(config) is not Config
+            or "getini" in vars(config)
+            or config.getini("enable_assertion_pass_hook")
+        ):
+            runtime["ephemeral_enabled"] = False
+            return
+        runtime["ephemeral_enabled"] = True
+        shard = cold_candidates[worker_index::workercount]
+        for fn in shard:
+            controller.prewarm(fn)
+    except Exception:
+        runtime["ephemeral_enabled"] = False
+        return
