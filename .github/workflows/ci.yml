@@ -133,6 +133,22 @@ jobs:
             fi
             "$compat_env/bin/python" scripts/smoke.py --pytest-version "$pytest_version"
           done
+          if [[ "${{ matrix.python }}" == "3.12" ]]; then
+            for pytest_version in 7.4.4 9.2.0; do
+              xdist_env=".compat-xdist-3.6.1-$pytest_version"
+              uv venv --python 3.12 "$xdist_env"
+              if [[ "$pytest_version" == 7.* ]]; then
+                asyncio_version="0.23.8"
+              else
+                asyncio_version="1.5.0"
+              fi
+              uv pip install --python "$xdist_env/bin/python" \
+                "pytest==$pytest_version" "pytest-asyncio==$asyncio_version" \
+                "pytest-cov==7.1.0" "pytest-xdist==3.6.1"
+              uv pip install --python "$xdist_env/bin/python" --only-binary :all: dist/*.whl
+              "$xdist_env/bin/python" -m pytest -q tests/test_schedule.py tests/test_profile.py tests/test_discovery.py
+            done
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheel-${{ matrix.os }}-py${{ matrix.python }}

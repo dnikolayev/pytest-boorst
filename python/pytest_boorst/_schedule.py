@@ -1,6 +1,7 @@
 """Optional duration ordering within stock xdist scope groups."""
 
 from __future__ import annotations
+import __future__
 
 import ast
 import hashlib
@@ -15,8 +16,60 @@ from types import CodeType
 import pytest
 
 CACHE_KEY = "boorst/schedule-v1"
-_SCOPE_SOURCE = "51f0d11f85b73c4a784587349dacc49692913b759c989cf7109287d792fe3013"
-_PROVIDER_SOURCE = "4c5461d8afbb8712605dd45d1a80813660c5534a23eab7ddda3b1a5b959d4ca6"
+_PROVIDER_3_0 = "c07608fb42b33f790cfa07704361e500692e4719619015a69a61113fa3eabc39"
+_PROVIDER_3_2 = "a52203e49c97405c6193795492c3d76c041e00af2ff75eb49a152205cdf509d4"
+_PROVIDER_3_6 = "4c5461d8afbb8712605dd45d1a80813660c5534a23eab7ddda3b1a5b959d4ca6"
+_SCOPE_3_2 = "66fafdedf6a811e3099f9cf2ae573616df6b1f3a977e0c6e6b2736f959331538"
+_SCOPE_3_6 = "399c7e360f3a610b55ce3e8bdbf5589fc14b876163f2fa2cd0768efa61a516b1"
+_XDIST_SOURCES = {
+    "3.0.2": (
+        "8a9b0b1862d9d1799468e2466d8def6c38a3b1c04ecd6606da82801e2018ead5",
+        _PROVIDER_3_0,
+    ),
+    "3.1.0": (
+        "6c47bbafed0a2e2437eecb3408ced98fc6440672468fd0647a62b42c8eab23f3",
+        _PROVIDER_3_0,
+    ),
+    "3.2.0": (_SCOPE_3_2, _PROVIDER_3_2),
+    "3.2.1": (_SCOPE_3_2, _PROVIDER_3_2),
+    "3.3.0": (_SCOPE_3_2, _PROVIDER_3_2),
+    "3.3.1": (_SCOPE_3_2, _PROVIDER_3_2),
+    "3.4.0": (_SCOPE_3_2, _PROVIDER_3_2),
+    "3.5.0": (
+        "4aeac6cc4f312db147f403641025ed19f37d0cabbca974b247348c719e51e96c",
+        _PROVIDER_3_2,
+    ),
+    "3.6.0": (_SCOPE_3_6, _PROVIDER_3_6),
+    "3.6.1": (_SCOPE_3_6, _PROVIDER_3_6),
+    "3.7.0": (
+        "3875467af9c3788be9aa9a6dba9040a568e069991c9fb005e5159932963494a7",
+        _PROVIDER_3_6,
+    ),
+    "3.8.0": (
+        "51f0d11f85b73c4a784587349dacc49692913b759c989cf7109287d792fe3013",
+        _PROVIDER_3_6,
+    ),
+}
+
+
+def _xdist_hashes(xdist_version):
+    if xdist_version.split(".", 1)[0] != "3":
+        return set(), set()
+    if xdist_version in _XDIST_SOURCES:
+        scope_hash, provider_hash = _XDIST_SOURCES[xdist_version]
+        return {scope_hash}, {provider_hash}
+    return (
+        {scope_hash for scope_hash, _ in _XDIST_SOURCES.values()},
+        {provider_hash for _, provider_hash in _XDIST_SOURCES.values()},
+    )
+
+
+def _future_preamble(code):
+    return "".join(
+        f"from __future__ import {name}\n"
+        for name in __future__.all_feature_names
+        if code.co_flags & getattr(__future__, name).compiler_flag
+    )
 
 
 def _valid_duration(value):
@@ -38,16 +91,21 @@ def _history(raw):
     }
 
 
-def _verified_scope(base):
+def _verified_scope(base, allowed_hashes=None):
     from .plugin import _same_code
 
+    if allowed_hashes is None:
+        allowed_hashes = {scope_hash for scope_hash, _ in _XDIST_SOURCES.values()}
     try:
-        source = inspect.getsource(base)
-        if hashlib.sha256(source.encode()).hexdigest() != _SCOPE_SOURCE:
+        schedule_fn = vars(base)["schedule"]
+        if not inspect.isfunction(schedule_fn):
             return False
-        source = "from __future__ import annotations\nimport pytest\n" + source
+        source = inspect.getsource(base)
+        if hashlib.sha256(source.encode()).hexdigest() not in allowed_hashes:
+            return False
+        source = _future_preamble(schedule_fn.__code__) + "import pytest\n" + source
         tree = ast.parse(source)
-        if "@pytest_ar" in base.schedule.__globals__:
+        if "@pytest_ar" in schedule_fn.__globals__:
             from _pytest.assertion.rewrite import rewrite_asserts
 
             rewrite_asserts(tree, source.encode())
@@ -56,6 +114,7 @@ def _verified_scope(base):
             "<verified xdist source>",
             "exec",
             dont_inherit=True,
+            optimize=sys.flags.optimize,
         )
         cls = next(item for item in code.co_consts if type(item) is CodeType)
         methods = {
@@ -84,24 +143,28 @@ def _verified_scope(base):
         return False
 
 
-def _verified_provider(provider, base):
+def _verified_provider(provider, base, allowed_hashes=None):
     from .plugin import _same_code
 
+    if allowed_hashes is None:
+        allowed_hashes = {provider_hash for _, provider_hash in _XDIST_SOURCES.values()}
     try:
         function = provider.pytest_xdist_make_scheduler
         if not inspect.isfunction(function):
             return False
         source = inspect.getsource(function)
-        if hashlib.sha256(source.encode()).hexdigest() != _PROVIDER_SOURCE:
+        if hashlib.sha256(source.encode()).hexdigest() not in allowed_hashes:
             return False
         if function.__globals__.get("LoadScopeScheduling") is not base:
             return False
         code = compile(
-            "from __future__ import annotations\nimport pytest\nclass DSession:\n"
+            _future_preamble(function.__code__)
+            + "import pytest\nclass DSession:\n"
             + source,
             "<verified xdist provider>",
             "exec",
             dont_inherit=True,
+            optimize=sys.flags.optimize,
         )
         cls = next(item for item in code.co_consts if type(item) is CodeType)
         expected = next(
@@ -144,6 +207,9 @@ class Scheduler:
         self.config = config
         self.base = None
         self.provider = None
+        self.xdist_version = None
+        self.scope_hashes = set()
+        self.provider_hashes = set()
         self.reason = "stock scheduling"
         self.active = False
         self.complete = True
@@ -151,11 +217,21 @@ class Scheduler:
         self.reports = {}
         self.history = {}
 
+    def pytest_report_header(self):
+        if self.base is None:
+            return f"boorst schedule: fallback ({self.reason})"
+        detail = (
+            f"{len(self.history)} cached durations"
+            if self.history
+            else "learning durations"
+        )
+        return f"boorst schedule: enabled (pytest-xdist {self.xdist_version}, {detail})"
+
     @pytest.hookimpl(optionalhook=True)
     def pytest_xdist_make_scheduler(self, config, log):
         if self.base is None:
             return None
-        if not _verified_provider(self.provider, self.base):
+        if not _verified_provider(self.provider, self.base, self.provider_hashes):
             self.reason = "scheduler provider changed; using stock scheduling"
             return None
         for impl in config.hook.pytest_xdist_make_scheduler.get_hookimpls():
@@ -177,7 +253,7 @@ class Scheduler:
 
             def _assign_work_unit(self, node):
                 if not self.ordered:
-                    if not _verified_scope(owner.base):
+                    if not _verified_scope(owner.base, owner.scope_hashes):
                         owner.reason = "scope scheduler changed; using stock order"
                         owner.active = False
                     elif _order_workqueue(self.workqueue, owner.history):
@@ -269,19 +345,36 @@ def install(config):
     elif not config.getoption("loadscopereorder", default=True):
         scheduler.reason = "scope reordering disabled; using stock scheduling"
     else:
+        xdist_version = None
         try:
-            if version("pytest-xdist") == "3.8.0":
+            xdist_version = version("pytest-xdist")
+            scope_hashes, provider_hashes = _xdist_hashes(xdist_version)
+            if scope_hashes:
                 from xdist.dsession import DSession
                 from xdist.scheduler.loadscope import LoadScopeScheduling
 
-                if _verified_scope(LoadScopeScheduling):
+                if _verified_scope(
+                    LoadScopeScheduling, scope_hashes
+                ) and _verified_provider(
+                    DSession, LoadScopeScheduling, provider_hashes
+                ):
                     scheduler.base = LoadScopeScheduling
                     scheduler.provider = DSession
+                    scheduler.xdist_version = xdist_version
+                    scheduler.scope_hashes = scope_hashes
+                    scheduler.provider_hashes = provider_hashes
                     scheduler.history = _history(config.cache.get(CACHE_KEY, {}))
         except (PackageNotFoundError, ImportError):
             pass
         if scheduler.base is None:
-            scheduler.reason = "unverified xdist implementation; using stock scheduling"
+            detected = (
+                f"pytest-xdist {xdist_version}"
+                if xdist_version
+                else "pytest-xdist unavailable"
+            )
+            scheduler.reason = (
+                f"unverified xdist implementation ({detected}); using stock scheduling"
+            )
     config.pluginmanager.register(scheduler, "boorst_schedule")
 
     def cleanup():

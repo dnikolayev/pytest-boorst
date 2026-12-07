@@ -1,9 +1,14 @@
+import inspect
 import json
 from collections import OrderedDict
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 
 import pytest
+import xdist.plugin as xdist_plugin
 from pytest_boorst import _schedule
+
+HAS_LOADSCOPE_REORDER = "loadscopereorder" in inspect.getsource(xdist_plugin)
 
 
 def test_duration_validation_and_missing_history_preserve_stock_order():
@@ -236,7 +241,14 @@ def test_grouped_run_preserves_fixtures_and_outcomes(pytester):
     "args,reason",
     [
         (("-p", "no:cacheprovider"), "cache provider unavailable"),
-        (("--no-loadscope-reorder",), "scope reordering disabled"),
+        pytest.param(
+            ("--no-loadscope-reorder",),
+            "scope reordering disabled",
+            marks=pytest.mark.skipif(
+                not HAS_LOADSCOPE_REORDER,
+                reason="--no-loadscope-reorder requires pytest-xdist 3.8+",
+            ),
+        ),
         (("--dist=load",), "requires --dist=loadscope"),
     ],
 )
@@ -266,10 +278,17 @@ def test_custom_scheduler_remains_in_control(pytester):
 
 
 @pytest.mark.parametrize(
-    "workers,expected",
-    [(0, "parallel workers required"), (2, "unverified xdist implementation")],
+    "workers,xdist_ver,expected",
+    [
+        (0, "99.0", "parallel workers required"),
+        (2, "2.5.0", "unverified xdist implementation (pytest-xdist 2.5.0)"),
+        (2, "99.0", "unverified xdist implementation (pytest-xdist 99.0)"),
+        (2, None, "unverified xdist implementation (pytest-xdist unavailable)"),
+    ],
 )
-def test_unverified_version_and_serial_runs_fall_back(monkeypatch, workers, expected):
+def test_unverified_version_and_serial_runs_fall_back(
+    monkeypatch, workers, xdist_ver, expected
+):
     manager = pytest.PytestPluginManager()
     options = {
         "boorst_schedule": True,
@@ -283,10 +302,84 @@ def test_unverified_version_and_serial_runs_fall_back(monkeypatch, workers, expe
         getoption=lambda key, default=None: options.get(key, default),
         add_cleanup=lambda callback: None,
     )
-    monkeypatch.setattr(_schedule, "version", lambda name: "99.0")
+    if xdist_ver is None:
+
+        def missing(name):
+            raise PackageNotFoundError(name)
+
+        monkeypatch.setattr(_schedule, "version", missing)
+    else:
+        monkeypatch.setattr(_schedule, "version", lambda name: xdist_ver)
     state = _schedule.install(config)
     assert state.base is None
     assert expected in state.reason
+    assert f"boorst schedule: fallback ({state.reason})" == state.pytest_report_header()
+
+
+def test_verified_xdist_3x_range_and_patch_versions_activate(monkeypatch):
+    assert _schedule._xdist_hashes("2.5.0") == (set(), set())
+    assert _schedule._xdist_hashes("4.0.0") == (set(), set())
+    for known in ("3.0.2", "3.2.1", "3.5.0", "3.6.1", "3.7.0", "3.8.0"):
+        scopes, providers = _schedule._xdist_hashes(known)
+        assert len(scopes) == 1 and len(providers) == 1
+    patch_scopes, patch_providers = _schedule._xdist_hashes("3.99.0")
+    assert len(patch_scopes) >= 6 and len(patch_providers) == 3
+
+    manager = pytest.PytestPluginManager()
+    options = {
+        "boorst_schedule": True,
+        "numprocesses": 2,
+        "dist": "loadscope",
+        "loadscopereorder": True,
+    }
+    config = SimpleNamespace(
+        cache=SimpleNamespace(get=lambda *args: {"test_a.py::test_one": 0.4}),
+        pluginmanager=manager,
+        getoption=lambda key, default=None: options.get(key, default),
+        add_cleanup=lambda callback: None,
+    )
+    monkeypatch.setattr(_schedule, "version", lambda name: "3.99.0")
+    state = _schedule.install(config)
+    assert state.base is not None
+    assert state.xdist_version == "3.99.0"
+    assert (
+        state.pytest_report_header()
+        == "boorst schedule: enabled (pytest-xdist 3.99.0, 1 cached durations)"
+    )
+
+
+def test_report_header_shows_enabled_and_fallback_status(pytester):
+    pytester.makepyfile("def test_example(): pass")
+    fallback = pytester.runpytest_subprocess(
+        "-n", "2", "--dist=load", "--boorst-schedule"
+    )
+    fallback.assert_outcomes(passed=1)
+    fallback.stdout.fnmatch_lines(
+        [
+            "*boorst schedule: fallback (requires --dist=loadscope; using stock scheduling)*",
+            "*boorst schedule: requires --dist=loadscope; using stock scheduling*",
+        ]
+    )
+    cold = pytester.runpytest_subprocess(
+        "-n", "2", "--dist=loadscope", "--boorst-schedule"
+    )
+    cold.assert_outcomes(passed=1)
+    cold.stdout.fnmatch_lines(
+        [
+            "*boorst schedule: enabled (pytest-xdist 3.*, learning durations)*",
+            "*boorst schedule: learning durations; stock loadscope order*",
+        ]
+    )
+    warm = pytester.runpytest_subprocess(
+        "-n", "2", "--dist=loadscope", "--boorst-schedule"
+    )
+    warm.assert_outcomes(passed=1)
+    warm.stdout.fnmatch_lines(
+        [
+            "*boorst schedule: enabled (pytest-xdist 3.*, 1 cached durations)*",
+            "*boorst schedule: ordering loadscope groups by cached durations*",
+        ]
+    )
 
 
 def test_scheduler_mutation_during_collection_preserves_stock_order(pytester):

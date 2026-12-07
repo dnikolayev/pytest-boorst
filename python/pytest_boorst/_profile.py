@@ -36,6 +36,18 @@ def _batch_function():
     return function, ""
 
 
+def _fixture_label(fixturedef):
+    argname = getattr(fixturedef, "argname", None)
+    name = argname if isinstance(argname, str) and argname else "<fixture>"
+    scope = getattr(fixturedef, "scope", None)
+    scope_label = scope if isinstance(scope, str) and scope else "unknown"
+    baseid = getattr(fixturedef, "baseid", None)
+    if isinstance(baseid, str) and baseid and baseid != ".":
+        normalized = baseid.replace("\\", "/")
+        return f"{normalized}::{name} ({scope_label})"
+    return f"{name} ({scope_label})"
+
+
 class Profiler:
     def __init__(self, config, *, batch_reporting=False):
         self.config = config
@@ -44,9 +56,11 @@ class Profiler:
         self.collection = 0.0
         self.execution = 0.0
         self.modules = defaultdict(float)
+        self.fixtures = {}
         self.reports = dict.fromkeys(PHASES, 0.0)
         self.workers = {}
         self.collect_stack = []
+        self.fixture_stack = []
         self.pending_reports = []
         self.batch_function = None
         self.batch_state = None
@@ -88,6 +102,27 @@ class Profiler:
                     self.modules[owner.nodeid] += max(0.0, elapsed - frame[0])
                     break
                 owner = owner.parent
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_fixture_setup(self, fixturedef, request):
+        started = time.perf_counter()
+        frame = [0.0]
+        self.fixture_stack.append(frame)
+        try:
+            yield
+        finally:
+            elapsed = time.perf_counter() - started
+            self.fixture_stack.pop()
+            if self.fixture_stack:
+                self.fixture_stack[-1][0] += elapsed
+            label = _fixture_label(fixturedef)
+            exclusive = max(0.0, elapsed - frame[0])
+            entry = self.fixtures.get(label)
+            if entry is None:
+                self.fixtures[label] = [exclusive, 1]
+            else:
+                entry[0] += exclusive
+                entry[1] += 1
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtestloop(self, session):
@@ -155,9 +190,23 @@ class Profiler:
     def snapshot(self):
         self._flush_reports()
         modules = dict(self.modules)
+        fixtures = {
+            name: {"seconds": values[0], "setups": values[1]}
+            for name, values in self.fixtures.items()
+        }
         for worker in self.workers.values():
             for name, duration in worker["modules"].items():
                 modules[name] = modules.get(name, 0.0) + duration
+            for name, stats in worker.get("fixtures", {}).items():
+                current = fixtures.get(name)
+                if current is None:
+                    fixtures[name] = {
+                        "seconds": stats["seconds"],
+                        "setups": stats["setups"],
+                    }
+                else:
+                    current["seconds"] += stats["seconds"]
+                    current["setups"] += stats["setups"]
         wall = (
             (self.finished or time.perf_counter()) - self.started
             if self.started is not None
@@ -172,7 +221,9 @@ class Profiler:
             ),
             "workers": len(self.workers),
             "reported_phase_sum": dict(self.reports),
+            "fixture_setup_sum": sum(stats["seconds"] for stats in fixtures.values()),
             "modules": modules,
+            "fixtures": fixtures,
         }
         if self.batch_state is not None:
             data["batch_reporting"] = dict(self.batch_state)
@@ -211,6 +262,8 @@ class Profiler:
             (f"Reported {phase} seconds (sum)", duration)
             for phase, duration in data["reported_phase_sum"].items()
         )
+        if data["fixtures"]:
+            rows.append(("Fixture setup seconds (sum)", data["fixture_setup_sum"]))
         for name, duration in rows:
             terminalreporter.write_line(f"{name:<38} {duration:9.3f}")
         terminalreporter.write_line(
@@ -228,6 +281,18 @@ class Profiler:
                 data["modules"].items(), key=lambda row: (-row[1], row[0])
             )[:10]:
                 terminalreporter.write_line(f"{duration:9.3f}  {name}")
+        if data["fixtures"]:
+            terminalreporter.write_line(
+                "Top fixture setup seconds (exclusive sum across workers):"
+            )
+            for name, stats in sorted(
+                data["fixtures"].items(),
+                key=lambda row: (-row[1]["seconds"], row[0]),
+            )[:10]:
+                noun = "setup" if stats["setups"] == 1 else "setups"
+                terminalreporter.write_line(
+                    f"{stats['seconds']:9.3f}  {name} [{stats['setups']} {noun}]"
+                )
 
 
 def install(config, *, batch_reporting=False):

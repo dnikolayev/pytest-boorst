@@ -155,7 +155,7 @@ that crashes before publishing its output cannot contribute its missing counters
 
 ## Experimental duration scheduling
 
-With pytest-xdist 3.8.0 installed, enable cached duration ordering explicitly:
+With pytest-xdist 3.x installed (verified across 3.0.2–3.8.0, plus unchanged 3.x patch releases), enable cached duration ordering explicitly:
 
 ```sh
 pytest -n auto --dist=loadscope --boorst-schedule -q tests/
@@ -169,16 +169,19 @@ how often session/module fixtures are instantiated across workers. Cache persist
 between CI runs is needed to use previously learned durations.
 
 This option works independently of `--boorst`; neither option enables the other.
-It requires CPython 3.10–3.14 with the GIL, pytest 7/8/9, and verified stock xdist
-3.8.0 scheduler code. Other scheduler plugins, unknown or modified implementations,
+It requires CPython 3.10–3.14 with the GIL, pytest 7/8/9, and verified stock
+`pytest-xdist` 3.x `LoadScopeScheduling` and `DSession` scheduler code. Other scheduler plugins, unknown or modified implementations,
 serial runs, another distribution mode, a disabled cache provider, or
 `--no-loadscope-reorder` retain stock scheduling. Missing history uses stock order;
 new tests use the median known duration. Failed, interrupted, incomplete or crashed
 runs do not replace the cached history. A cache write failure does not change test
-outcomes; unreadable history makes the next run learn again. The summary explains
-activation or fallback.
+outcomes; unreadable history makes the next run learn again. Both the session header
+(at default or verbose output) and the terminal summary report activation or the
+specific fallback reason, including the detected `pytest-xdist` version when
+scheduler verification declines.
 
-The guarded four-worker comparison on a 1,413-test workload measured **0.61% less
+Suites with skewed module/class durations tend to benefit more from longest-first
+scope ordering than suites with uniform group durations. The guarded four-worker comparison on a 1,413-test workload measured **0.61% less
 time** across five pairs; an earlier 10.72% result did not reproduce. This is a Python scheduling
 policy, not a Rust speedup or an established 5% improvement. Measure it on your own
 suite before adopting it. See the [experiment results](RESULTS.md#non-daemon-acceleration-experiments).
@@ -191,16 +194,27 @@ Use the optional profiler with the same pytest arguments:
 uv run --no-sync pytest --boorst --boorst-profile -q tests/
 ```
 
-`--boorst-profile` also works without `--boorst` to observe stock collection.
-It reports wall time since session start, collection and test-loop wall time,
-reported setup/call/teardown duration sums, and the 10 largest module collection
-totals. Collection and test-loop wall times cover the observed hook spans; outer
-third-party wrappers can perform additional work outside them. Module totals are
-exclusive collect-report work attributed to each module, including its class
-collectors, rather than isolated import time. Setup and teardown include pytest hooks; these are not isolated fixture
-body timings. Under xdist, worker collection time is a sum and can exceed elapsed
-wall time. Module totals include repeated worker collection. Crashed workers may
-leave missing collection observations.
+`--boorst-profile` also works without `--boorst` to observe stock collection and
+execution. It reports:
+
+- Wall time since `pytest_sessionstart`, collection wall time, and test-loop wall time.
+- Reported `setup`, `call`, and `teardown` duration sums, plus exclusive `Fixture setup seconds (sum)` from `pytest_fixture_setup`.
+- The 10 largest module collection totals (exclusive collect-report work per module, including its class collectors).
+- The 10 largest fixture setup totals (exclusive `pytest_fixture_setup` seconds across workers, annotated with fixture scope, defining module/directory when non-root, and setup execution count `[N setups]`).
+
+Comparing these numbers separates collection bottlenecks from fixture and test-body
+bottlenecks:
+
+- **Collection-bound suites** (`Collection wall` or `Worker collection seconds` large relative to `Test loop wall`): check `Top module collection seconds` for modules importing heavy dependencies at top level, or enable `--boorst` on Python 3.14 / `pytest 9.1.1+` when cold assertion rewriting, `PYTHONDONTWRITEBYTECODE=1` multi-worker runs, or large explicit file lists dominate.
+- **Fixture-bound suites** (`Reported setup` / `Fixture setup seconds` or `Reported teardown` large relative to `Reported call`): check `Top fixture setup seconds` and each fixture's `[N setups]` count. A high `[N setups]` count on a `function`-scoped fixture highlights candidates for broader scoping (`module` / `session`) or lighter test resets; `[N setups]` exceeding the number of modules on a `module`/`class` fixture under `pytest -n auto` (default `--dist=load`) indicates cross-worker group splitting that `--dist=loadscope` (optionally paired with `--boorst-schedule`) avoids; and `[W setups]` on a `session` fixture reflects one instantiation per active `xdist` worker. Yield-fixture finalizers appear in `Reported teardown seconds (sum)`.
+
+Collection and test-loop wall times cover the observed hook spans; outer
+third-party wrappers can perform additional work outside them. Setup and teardown
+phase sums also include non-fixture `pytest_runtest_setup` / `pytest_runtest_teardown`
+hooks, which explains any gap between `Reported setup seconds (sum)` and
+`Fixture setup seconds (sum)`. Under xdist, worker collection time and phase/fixture
+totals are sums across workers and can exceed elapsed wall time. Crashed workers may
+leave missing worker-local observations.
 
 Interpreter, plugin and early conftest imports precede these hooks. Use Python's
 separate tracing when investigating startup:
@@ -262,7 +276,7 @@ wheels and tests Python 3.10–3.14 on Linux, plus macOS and Windows smoke cover
 rebuilds the source distribution against `pytest 9.2.0`.
 The Linux Python 3.10–3.14 wheel lanes also run ID, plugin-integration, profiler, scheduling and installed-wheel
 smoke checks with pytest 7.4.4, 8.4.2, and 9.1.1 in separate environments (including the full suite on 9.1.1). The Python 3.12
-lane also runs the complete suite with pytest 9.0.2 and 9.0.3.
+lane also runs the complete suite with pytest 9.0.2 and 9.0.3, plus `pytest-xdist 3.6.1` compatibility checks across pytest 7.4.4 and 9.2.0.
 Normal wheel-installation checks preserve pytest 6.2.5 in a separate environment
 and compare fallback IDs and phase outcomes against stock pytest.
 An independent benchmark job retains raw timings and CPU/memory observations.

@@ -76,6 +76,80 @@ def test_profile_preserves_outcomes_and_does_not_enable_acceleration(
     assert list(data["modules"]) == [
         "test_profile_preserves_outcomes_and_does_not_enable_acceleration.py"
     ]
+    assert data["fixtures"]["service (session)"]["setups"] == 1
+    assert data["fixture_setup_sum"] > 0
+
+
+@pytest.mark.parametrize("workers", [(), ("-n", "2"), ("-n", "2", "--dist=loadscope")])
+def test_profile_attributes_exclusive_fixture_setup_and_counts(pytester, workers):
+    pytester.makeconftest("""
+        import json
+        import time
+        from pathlib import Path
+        import pytest
+        @pytest.fixture(scope="session")
+        def root_service():
+            time.sleep(0.015)
+            return "root"
+        @pytest.fixture
+        def late_child():
+            time.sleep(0.02)
+            return "child"
+        @pytest.fixture
+        def dynamic_parent(request, root_service):
+            time.sleep(0.01)
+            return (root_service, request.getfixturevalue("late_child"))
+        @pytest.hookimpl(trylast=True)
+        def pytest_sessionfinish(session, exitstatus):
+            if hasattr(session.config, "workerinput"):
+                return
+            observer = session.config.pluginmanager.get_plugin("boorst_profile")
+            Path("fixtures.json").write_text(json.dumps(observer.snapshot()))
+    """)
+    sub = pytester.path / "sub"
+    sub.mkdir()
+    for name in ("test_alpha.py", "test_beta.py"):
+        (sub / name).write_text(
+            "import time\nimport pytest\n"
+            "@pytest.fixture(scope='module')\n"
+            "def local_mod():\n"
+            "    time.sleep(0.01)\n"
+            "    return 1\n"
+            "def test_one(dynamic_parent, local_mod):\n"
+            "    assert dynamic_parent == ('root', 'child') and local_mod == 1\n"
+            "def test_two(dynamic_parent, local_mod):\n"
+            "    assert dynamic_parent[0] == 'root' and local_mod == 1\n"
+        )
+    result = pytester.runpytest_subprocess("-q", "--boorst-profile", *workers, "sub")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        [
+            "*Fixture setup seconds (sum)*",
+            "*Top fixture setup seconds (exclusive sum across workers):*",
+            "*late_child (function) ?4 setups?*",
+            "*dynamic_parent (function) ?4 setups?*",
+        ]
+    )
+    snapshot = json.loads((pytester.path / "fixtures.json").read_text())
+    fixtures = snapshot["fixtures"]
+    expected_root_setups = 2 if workers else 1
+    assert fixtures["root_service (session)"]["setups"] == expected_root_setups
+    assert fixtures["late_child (function)"]["setups"] == 4
+    assert fixtures["dynamic_parent (function)"]["setups"] == 4
+    if workers == ("-n", "2"):
+        assert fixtures["sub/test_alpha.py::local_mod (module)"]["setups"] in {1, 2}
+        assert fixtures["sub/test_beta.py::local_mod (module)"]["setups"] in {1, 2}
+    else:
+        assert fixtures["sub/test_alpha.py::local_mod (module)"]["setups"] == 1
+        assert fixtures["sub/test_beta.py::local_mod (module)"]["setups"] == 1
+    # Exclusive attribution subtracts late_child (4 * 20ms) from dynamic_parent (4 * 10ms).
+    assert (
+        fixtures["late_child (function)"]["seconds"]
+        > fixtures["dynamic_parent (function)"]["seconds"]
+    )
+    assert snapshot["fixture_setup_sum"] == pytest.approx(
+        sum(item["seconds"] for item in fixtures.values())
+    )
 
 
 def test_profile_xdist_reports_worker_collection_and_controller_wall(pytester):
