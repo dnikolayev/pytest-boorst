@@ -317,13 +317,11 @@ def test_unverified_version_and_serial_runs_fall_back(
 
 
 def test_verified_xdist_3x_range_and_patch_versions_activate(monkeypatch):
-    assert _schedule._xdist_hashes("2.5.0") == (set(), set())
-    assert _schedule._xdist_hashes("4.0.0") == (set(), set())
+    assert _schedule._xdist_pairs("2.5.0") == set()
+    assert _schedule._xdist_pairs("4.0.0") == set()
     for known in ("3.0.2", "3.2.1", "3.5.0", "3.6.1", "3.7.0", "3.8.0"):
-        scopes, providers = _schedule._xdist_hashes(known)
-        assert len(scopes) == 1 and len(providers) == 1
-    patch_scopes, patch_providers = _schedule._xdist_hashes("3.99.0")
-    assert len(patch_scopes) >= 6 and len(patch_providers) == 3
+        assert len(_schedule._xdist_pairs(known)) == 1
+    assert len(_schedule._xdist_pairs("3.99.0")) >= 6
 
     manager = pytest.PytestPluginManager()
     options = {
@@ -344,7 +342,7 @@ def test_verified_xdist_3x_range_and_patch_versions_activate(monkeypatch):
     assert state.xdist_version == "3.99.0"
     assert (
         state.pytest_report_header()
-        == "boorst schedule: enabled (pytest-xdist 3.99.0, 1 cached durations)"
+        == "boorst schedule: enabled (pytest-xdist 3.99.0, 1 cached duration)"
     )
 
 
@@ -376,7 +374,7 @@ def test_report_header_shows_enabled_and_fallback_status(pytester):
     warm.assert_outcomes(passed=1)
     warm.stdout.fnmatch_lines(
         [
-            "*boorst schedule: enabled (pytest-xdist 3.*, 1 cached durations)*",
+            "*boorst schedule: enabled (pytest-xdist 3.*, 1 cached duration)*",
             "*boorst schedule: ordering loadscope groups by cached durations*",
         ]
     )

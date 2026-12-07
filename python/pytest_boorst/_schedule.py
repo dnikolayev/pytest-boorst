@@ -52,16 +52,12 @@ _XDIST_SOURCES = {
 }
 
 
-def _xdist_hashes(xdist_version):
+def _xdist_pairs(xdist_version):
     if xdist_version.split(".", 1)[0] != "3":
-        return set(), set()
+        return set()
     if xdist_version in _XDIST_SOURCES:
-        scope_hash, provider_hash = _XDIST_SOURCES[xdist_version]
-        return {scope_hash}, {provider_hash}
-    return (
-        {scope_hash for scope_hash, _ in _XDIST_SOURCES.values()},
-        {provider_hash for _, provider_hash in _XDIST_SOURCES.values()},
-    )
+        return {_XDIST_SOURCES[xdist_version]}
+    return set(_XDIST_SOURCES.values())
 
 
 def _future_preamble(code):
@@ -220,11 +216,9 @@ class Scheduler:
     def pytest_report_header(self):
         if self.base is None:
             return f"boorst schedule: fallback ({self.reason})"
-        detail = (
-            f"{len(self.history)} cached durations"
-            if self.history
-            else "learning durations"
-        )
+        count = len(self.history)
+        noun = "duration" if count == 1 else "durations"
+        detail = f"{count} cached {noun}" if count else "learning durations"
         return f"boorst schedule: enabled (pytest-xdist {self.xdist_version}, {detail})"
 
     @pytest.hookimpl(optionalhook=True)
@@ -348,21 +342,25 @@ def install(config):
         xdist_version = None
         try:
             xdist_version = version("pytest-xdist")
-            scope_hashes, provider_hashes = _xdist_hashes(xdist_version)
-            if scope_hashes:
+            pairs = _xdist_pairs(xdist_version)
+            if pairs:
                 from xdist.dsession import DSession
                 from xdist.scheduler.loadscope import LoadScopeScheduling
 
-                if _verified_scope(
-                    LoadScopeScheduling, scope_hashes
-                ) and _verified_provider(
-                    DSession, LoadScopeScheduling, provider_hashes
-                ):
+                matched_pairs = {
+                    (scope_hash, provider_hash)
+                    for scope_hash, provider_hash in pairs
+                    if _verified_scope(LoadScopeScheduling, {scope_hash})
+                    and _verified_provider(
+                        DSession, LoadScopeScheduling, {provider_hash}
+                    )
+                }
+                if matched_pairs:
                     scheduler.base = LoadScopeScheduling
                     scheduler.provider = DSession
                     scheduler.xdist_version = xdist_version
-                    scheduler.scope_hashes = scope_hashes
-                    scheduler.provider_hashes = provider_hashes
+                    scheduler.scope_hashes = {s for s, _ in matched_pairs}
+                    scheduler.provider_hashes = {p for _, p in matched_pairs}
                     scheduler.history = _history(config.cache.get(CACHE_KEY, {}))
         except (PackageNotFoundError, ImportError):
             pass
