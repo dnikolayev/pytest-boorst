@@ -30,8 +30,11 @@ _IGNORE_COLLECT_SHA256 = (
     "7329f1c31d9a480829163bd7d1a3083b3ffe434553edbc2c3ff7a3636b41cf08"
 )
 _IN_VENV_SHA256 = "e1f959b5e1be9d659b417d1f1660379ede69068652436a7508ea594c558d66d0"
-_XDIST_COLLECTREPORT_SHA256 = (
-    "e42fafa57b80b214be0c7693dbfc5d78f0f2da0caf68faa461984277eec868e8"
+_XDIST_COLLECTREPORT_SHA256S = frozenset(
+    {
+        "9b5cb7d4c95be175e5a6b07181a09eba3060496fe8e45fa157eb66d858d1a309",
+        "e42fafa57b80b214be0c7693dbfc5d78f0f2da0caf68faa461984277eec868e8",
+    }
 )
 _METHODS = (Session.collect, Session._collect_one_node, Dir.collect, Package.collect)
 _METHOD_HASHES = {
@@ -77,7 +80,7 @@ _HOOK_HASHES = {
         "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "29629dfaf02a19320d591003af61b89743f472fb2e370dc23067ee71f0b786d3",
         "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "52a840fb38a24163aa35e4adea902fe4e1206c19d4b8b51a2984b27c71129bc9",
         "_pytest.junitxml.LogXML.pytest_collectreport": "a6e2a28d17f0451198c7403519336b38c2952b8ef2804d4f9a8206b4b6d73d2b",
-        "xdist.remote.WorkerInteractor.pytest_collectreport": _XDIST_COLLECTREPORT_SHA256,
+        "xdist.remote.WorkerInteractor.pytest_collectreport": _XDIST_COLLECTREPORT_SHA256S,
     },
     "9.2.0": {
         **_COMMON_HOOK_HASHES,
@@ -85,7 +88,7 @@ _HOOK_HASHES = {
         "_pytest.fixtures.FixtureManager.pytest_make_collect_report": "e892d6afc45832a3cc2c590003b1ad48f21ff353dbdd414dbbf0869bf4cb70a8",
         "_pytest.cacheprovider.LFPlugin.pytest_collectreport": "9e434c0e34f67a81790dc16e645184865fd588e18dd1dfd3de3efc448b425435",
         "_pytest.junitxml.LogXML.pytest_collectreport": "6c682ef55cc744046521f5a570996a0add9a15376b4f9f83b1f35b9134506ecc",
-        "xdist.remote.WorkerInteractor.pytest_collectreport": _XDIST_COLLECTREPORT_SHA256,
+        "xdist.remote.WorkerInteractor.pytest_collectreport": _XDIST_COLLECTREPORT_SHA256S,
     },
 }
 
@@ -166,7 +169,7 @@ def _verified_xdist_worker_hook(function):
         reference = remote.WorkerInteractor.pytest_collectreport
         if (
             hasattr(reference, "__wrapped__")
-            or _hash(reference) != _XDIST_COLLECTREPORT_SHA256
+            or _hash(reference) not in _XDIST_COLLECTREPORT_SHA256S
         ):
             return False
         return _same_code(function.__code__, reference.__code__)
@@ -390,9 +393,14 @@ def install(session, state):
             if _verified_xdist_worker_hook(function):
                 continue
             name = f"{function.__module__}.{function.__qualname__}"
-            if hasattr(function, "__wrapped__") or _hash(function) != hook_hashes.get(
-                name
-            ):
+            expected = hook_hashes.get(name)
+            digest = _hash(function)
+            matched = (
+                digest in expected
+                if isinstance(expected, frozenset)
+                else digest == expected
+            )
+            if hasattr(function, "__wrapped__") or not matched:
                 return
         options = _options(config)
         plugins = frozenset(config.pluginmanager.get_plugins())

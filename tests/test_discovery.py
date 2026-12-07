@@ -248,7 +248,21 @@ def test_xfail(answer):
     assert state["native_calls"] == 1
 
 
-@pytest.mark.parametrize("control", ["duplicate", "selector", "lastfailed", "method"])
+@pytest.mark.parametrize(
+    "control",
+    [
+        "duplicate",
+        "selector",
+        "lastfailed",
+        pytest.param(
+            "method",
+            marks=pytest.mark.skipif(
+                not hasattr(pytest.Session, "_collect_one_node"),
+                reason="requires Session._collect_one_node",
+            ),
+        ),
+    ],
+)
 def test_unsupported_plans_preserve_stock_behavior(pytester, monkeypatch, control):
     hook = (
         """
