@@ -336,6 +336,8 @@ def schemas():
         for key in fields + LOCATIONS:
             if own.get(key, MISSING) is not (None if key in defaults else MISSING):
                 raise ValueError("modified AST field descriptor")
+        if "docstring" in own:
+            raise ValueError("modified AST docstring attribute")
         for key in SPECIALS:
             value = own.get(key, MISSING)
             expected = _SLOTS.get(name, {}).get(key)
@@ -382,7 +384,13 @@ def schemas():
         keys = tuple(
             dict.fromkeys(
                 SPECIALS
-                + ("_fields", "_attributes", "_field_types", "__match_args__")
+                + (
+                    "_fields",
+                    "_attributes",
+                    "_field_types",
+                    "__match_args__",
+                    "docstring",
+                )
                 + fields
                 + LOCATIONS
             )
@@ -394,6 +402,8 @@ def schemas():
             for key in fields + LOCATIONS:
                 if own.get(key, MISSING) is not (None if key in defaults else MISSING):
                     raise ValueError("modified inherited AST field")
+            if "docstring" in own:
+                raise ValueError("modified inherited AST docstring attribute")
             for key in keys:
                 value = own.get(key, MISSING)
                 checks.append(

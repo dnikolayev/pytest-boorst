@@ -35,6 +35,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --lib
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: "1.85.0"
+      - run: cargo +1.85.0 check --locked --all-targets
 
   wheels:
     name: Wheel / ${{ matrix.os }} / Python ${{ matrix.python }}

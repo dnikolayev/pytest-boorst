@@ -1,8 +1,8 @@
 # Evidence and optimization decisions
 
 Boorst targets duplicate ASCII parameter-ID bookkeeping, a narrow explicit-file
-directory-discovery plan, and guarded module batches of assertion-location updates.
-Enabling it is not evidence of a speedup.
+directory-discovery plan, and guarded native AST assertion rewriting and location
+batching. Enabling it is not evidence of a speedup.
 See [README measurements](README.md#performance-evidence) for three-run full-pytest
 synthetic results. These results do not predict application CI duration.
 
@@ -27,6 +27,7 @@ synthetic results. These results do not predict application CI duration.
 | Directory reuse in xdist workers and JUnit XML runs | Implemented in 0.1.3. Verifies stock `LogXML.pytest_collectreport` and worker `__channelexec__.WorkerInteractor.pytest_collectreport` (matched by source hash and compiled bytecode against `xdist.remote`), both of which ignore passing collector reports. |
 | Pre-index `--ignore` paths and gate `_in_venv` on directories | Implemented in 0.1.3. Verified stock `pytest_ignore_collect` caches `frozenset(absolutepath(x) for x in excludeopt)` keyed live by `(os.getcwd(), tuple(excludeopt))` and skips `_in_venv` file probes on non-directories. |
 | Ephemeral cross-worker rewritten-bytecode cache under `PYTHONDONTWRITEBYTECODE=1` | Implemented in 0.1.3 for POSIX CPython 3.14 (`pytest 9.1.1` / `9.2.0`) with local `popen` xdist (`>= 2` workers, `>= 16` cold files). Workers pre-warm disjoint shards into a controller-owned `0700` temp directory removed at session teardown; syntax errors and warning-emitting modules bypass caching. |
+| Move cold-cache AST assertion rewrite pass into single-pass native Rust | Implemented in 0.1.5 for GIL-enabled CPython 3.14 (`pytest 9.1.1` / `9.2.0`). Replaces Python `AssertionRewriter.run` and second-pass location filling with an atomic preflighted Rust AST rewriter that stamps coordinates at node allocation via `Py_tp_new`, preserving `ast.dump(..., include_attributes=True)`, bytecode, `co_positions()`, and `CoverageData` branch-arc equivalence while declining atomically to stock on tuple-assertion warnings or modified AST/runtime state. |
 | Cache `FixtureManager.getfixtureinfo` or `inspect.signature` | Rejected. Profiling measured `getfixtureinfo` and `_signature_from_callable` at `0.45%–0.48%` of synthetic full runs (`10–11 ms`) and `0.72%–1.21%` of a 2,415-test production-style full run (`177–297 ms`), below the 5% full-run gate. |
 | Further defer or cache `install_native` cold verification | Rejected. Lazy standby in 0.1.2 already avoids verification on warm `.pyc` caches, and cold first-module verification takes `24.53 ms` median (`< 0.5%` of cold multi-module runs). |
 
@@ -107,6 +108,45 @@ dominated collection, `-n 8` measured 27.7753 s stock, 24.3365 s on 0.1.2, and
 24.0497 s on 0.1.3 (13.41% less than stock, 1.18% less than 0.1.2). Ephemeral caching
 accelerates test-module assertion rewriting and compilation; it does not cache
 ordinary application imports when `PYTHONDONTWRITEBYTECODE=1` is set.
+
+## Version 0.1.5 native AST assertion-rewriting measurements
+
+In 0.1.3, stage profiling of cold-cache `_rewrite_test` across 32 modules (4,096
+assertions) on macOS ARM64, CPython 3.14.7 and `pytest 9.2.0` showed that irreducible
+C file reads, `ast.parse`, and `compile` accounted for only 28.0%–35.4% of rewrite
+time, while 64.6%–72.0% remained in Python `AssertionRewriter.run` visitor object
+construction plus the second-pass `LocationPlan.fill_batches` dictionary walk and
+repeated per-file AST class checks. Version 0.1.5 moves the module AST rewrite pass
+and inline 4-tuple coordinate stamping into a single preflighted Rust pass
+(`LocationPlan.rewrite_module`), used by both single-worker `_rewrite_test` and xdist
+ephemeral shard pre-warming.
+
+Five rotating three-way fresh-process trials (`stock`, `0.1.3`, and `0.1.5`) ran on
+macOS ARM64, CPython 3.14.7, `pytest 9.2.0`, `coverage 7.18.0`, `pytest-cov 7.1.0`,
+and `pytest-xdist 3.8.0` with `PYTHONDONTWRITEBYTECODE=1` and isolated caches. The
+rich realistic suite exercises boolean short-circuiting (`and` / `or`), calls with
+varargs and keyword arguments, chained comparisons, walrus (`:=`) operands, attribute
+and subscript loads, unary/binary operators, and formatted assertion messages. All
+trials verified matching pass counts, exit status, and—for `--cov --cov-branch`
+workloads—exact `CoverageData` line and branch arc equality.
+
+| Cold `PYTHONDONTWRITEBYTECODE=1` workload | Stock | Boorst 0.1.3 | Boorst 0.1.5 | Change vs Stock (vs 0.1.3) |
+| --- | ---: | ---: | ---: | ---: |
+| Simple 32 modules (4,096 assertions), serial | 1.8689 s | 1.7682 s | 0.9349 s | 49.98% less (47.13% less) |
+| Simple 32 modules (4,096 assertions), serial `--cov --cov-branch` | 2.0158 s | 2.0484 s | 1.1545 s | 42.73% less (43.64% less) |
+| Rich 32 modules (4,096 assertions), serial | 2.9590 s | 2.5743 s | 1.4074 s | 52.44% less (45.33% less) |
+| Rich 32 modules (4,096 assertions), serial `--cov --cov-branch` | 3.1529 s | 3.4119 s | 2.3562 s | 25.27% less (30.94% less) |
+| Rich 64 modules (8,192 assertions), serial | 5.5289 s | 4.6359 s | 2.3606 s | 57.30% less (49.08% less) |
+| Rich 64 modules (8,192 assertions), `xdist -n 4` | 10.3739 s | 3.7732 s | 1.7772 s | 82.87% less (52.90% less) |
+
+In the standard two-way `benchmarks/assertions.py --repeats 5` cold/warm harness (32
+modules, 256 tests, 4,096 assertions), cold plain runs measured 1.8350 s stock versus
+0.8186 s enabled (55.39% less, 32 native batches), cold `--cov --cov-branch` runs
+measured 2.0047 s stock versus 0.9868 s enabled (50.78% less, 32 native batches), and
+warm `--cov --cov-branch` runs with lazy standby measured 0.3799 s stock versus
+0.3818 s enabled (1.9 ms difference, zero native batches). Suites whose runtime is
+dominated by importing large third-party packages or executing fixtures and I/O will
+see smaller proportional full-run changes.
 
 ## Non-daemon acceleration experiments
 
