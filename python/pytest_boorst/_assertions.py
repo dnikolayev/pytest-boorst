@@ -1,4 +1,4 @@
-"""Guarded batching of locations in freshly parsed pytest assertion trees."""
+"""Guarded native AST assertion rewriting and location batching for pytest."""
 
 import _imp
 import ast
@@ -442,8 +442,10 @@ def install_native(native, config=None, *, state=None):
         if not _plain_builtin(builtins.compile, "compile"):
             raise ValueError("modified parser compiler")
         plan = make_plan(native)
-        if not callable(getattr(plan, "valid_classes", None)) or not callable(
-            getattr(plan, "fill_batches", None)
+        if (
+            not callable(getattr(plan, "valid_classes", None))
+            or not callable(getattr(plan, "fill_batches", None))
+            or not callable(getattr(plan, "rewrite_module", None))
         ):
             raise ValueError("assertion native helper unavailable")
         rewrite_source, rewrite_code = _compiled_module(rewrite, spec["rewrite_sha256"])
@@ -653,7 +655,7 @@ def install_native(native, config=None, *, state=None):
         )
         use_source_hash = spec["source_hash"]
 
-        def eligible(*, cached=True):
+        def eligible(*, cached=True, check_classes=True):
             return (
                 threading.active_count is thread_count
                 and thread_count.__code__ is thread_code
@@ -685,7 +687,7 @@ def install_native(native, config=None, *, state=None):
                 and _operator_map(binops, fingerprints.BINOPS)
                 and _operator_map(unaryops, fingerprints.UNARYOPS)
                 and (not cached or _cached_config(config))
-                and plan.valid_classes()
+                and (not check_classes or plan.valid_classes())
             )
 
         def flush(writer):
@@ -811,7 +813,7 @@ def install_native(native, config=None, *, state=None):
 
         def rewrite_test(fn, current_config):
             scoped = current_config is config
-            if not scoped or not eligible():
+            if not scoped or not eligible(check_classes=False):
                 controller.counts["guard_fallback"] += 1
                 controller._report()
                 return original(fn, current_config)
@@ -829,12 +831,13 @@ def install_native(native, config=None, *, state=None):
                 stamp_trusted
                 and type(source) is bytes
                 and type(filename) is str
-                and eligible()
+                and eligible(check_classes=False)
             )
             if (
                 ephemeral_dir is not None
                 and runtime.get("ephemeral_enabled", False)
                 and trusted
+                and plan.valid_classes()
             ):
                 key = cache_key(filename, source)
                 cache_path = os.path.join(ephemeral_dir, f"{key}.pyc")
@@ -863,35 +866,47 @@ def install_native(native, config=None, *, state=None):
                     controller._report()
                     return stamp, cached_code
             tree = namespace["ast"].parse(source, filename=filename)
-            if not trusted or not eligible():
+            if not trusted:
                 controller.counts["guard_fallback"] += 1
                 controller._report()
                 namespace["rewrite_asserts"](tree, source, filename, current_config)
             else:
-                writer = rewriter_type(filename, current_config, source)
-                if (
-                    type(writer.enable_assertion_pass_hook) is not bool
-                    or writer.enable_assertion_pass_hook
-                    or not eligible()
-                ):
+                rewritten = plan.rewrite_module(tree, use_source_hash)
+                if rewritten is not None:
+                    if rewritten:
+                        controller.counts["attempted"] += 1
+                        controller.counts["accepted"] += 1
+                        controller.counts["assertions"] += rewritten
+                        controller._report()
+                elif not plan.valid_classes():
                     controller.counts["guard_fallback"] += 1
                     controller._report()
-                    writer.run(tree)
+                    namespace["rewrite_asserts"](tree, source, filename, current_config)
                 else:
-                    writer.__class__ = BatchedRewriter
-                    writer._boorst_location_batches = []
-                    try:
-                        original_run(writer, tree)
-                    finally:
-                        flush(writer)
-                        del writer._boorst_location_batches
+                    writer = rewriter_type(filename, current_config, source)
+                    if (
+                        type(writer.enable_assertion_pass_hook) is not bool
+                        or writer.enable_assertion_pass_hook
+                        or not eligible()
+                    ):
+                        controller.counts["guard_fallback"] += 1
+                        controller._report()
+                        writer.run(tree)
+                    else:
+                        writer.__class__ = BatchedRewriter
+                        writer._boorst_location_batches = []
+                        try:
+                            original_run(writer, tree)
+                        finally:
+                            flush(writer)
+                            del writer._boorst_location_batches
             code = current_builtin(namespace, builtin_namespace, "compile")(
                 tree, filename, "exec", dont_inherit=True
             )
             return stamp, code
 
         def prewarm_file(fn):
-            if ephemeral_dir is None or not eligible():
+            if ephemeral_dir is None or not eligible(check_classes=False):
                 return
             try:
                 if not stat.S_ISREG(os.stat(fn).st_mode):
@@ -919,37 +934,23 @@ def install_native(native, config=None, *, state=None):
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
                     return
-                if os.path.exists(cache_path) or not eligible():
+                if os.path.exists(cache_path) or not eligible(check_classes=False):
                     return
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     tree = namespace["ast"].parse(source, filename=filename)
-                    writer = rewriter_type(filename, config, source)
-                    if (
-                        type(writer.enable_assertion_pass_hook) is not bool
-                        or writer.enable_assertion_pass_hook
-                    ):
-                        return
-                    writer.__class__ = BatchedRewriter
-                    writer._boorst_location_batches = []
-                    try:
-                        original_run(writer, tree)
-                    finally:
-                        batches = writer._boorst_location_batches
-                        del writer._boorst_location_batches
-                    if caught or writer.__class__ is not BatchedRewriter:
-                        return
-                    if batches and not plan.fill_batches(batches):
+                    rewritten = plan.rewrite_module(tree, use_source_hash)
+                    if caught or rewritten is None:
                         return
                     code = current_builtin(namespace, builtin_namespace, "compile")(
                         tree, filename, "exec", dont_inherit=True
                     )
-                if caught or not eligible():
+                if caught or not eligible(check_classes=False):
                     return
-                if batches:
+                if rewritten:
                     controller.counts["attempted"] += 1
                     controller.counts["accepted"] += 1
-                    controller.counts["assertions"] += len(batches)
+                    controller.counts["assertions"] += rewritten
                     controller._report()
                 write_cached_code(cache_path, code)
             except Exception:
@@ -971,7 +972,7 @@ def install_native(native, config=None, *, state=None):
         controller.original, controller.replacement = original, rewrite_test
         rewrite._rewrite_test = rewrite_test
         controller.active = True
-        controller.reason = "verified assertion location batching"
+        controller.reason = "verified native assertion rewriting"
     except (
         AttributeError,
         ImportError,
@@ -1065,7 +1066,7 @@ def install(config, state):
 
     details.update(
         status="active",
-        reason="assertion location batching standby",
+        reason="native assertion rewriting standby",
     )
     if RUNTIME_KEY is not None:
         config.stash.setdefault(RUNTIME_KEY, {})["ensure_assertion_controller"] = (

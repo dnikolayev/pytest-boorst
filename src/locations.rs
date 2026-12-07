@@ -6,10 +6,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyMappingProxy, PyString, PyTuple, PyType};
 use std::collections::{HashMap, HashSet};
 
-const LOCATIONS: [&str; 4] = ["lineno", "col_offset", "end_lineno", "end_col_offset"];
-const MAX_DEPTH: usize = 64;
+pub(crate) const LOCATIONS: [&str; 4] = ["lineno", "col_offset", "end_lineno", "end_col_offset"];
+pub(crate) const MAX_DEPTH: usize = 64;
 const MAX_VISITS: usize = 100_000;
-const MAX_BATCH_VISITS: usize = 1_000_000;
+pub(crate) const MAX_BATCH_VISITS: usize = 1_000_000;
 
 struct Check {
     index: usize,
@@ -24,8 +24,8 @@ type NodeValues<'py> = (
 );
 type GuardMap = HashMap<(usize, String), (usize, Option<Py<PyAny>>)>;
 
-struct Field {
-    default: Option<Py<PyAny>>,
+pub(crate) struct Field {
+    pub(crate) default: Option<Py<PyAny>>,
 }
 
 struct FieldMap {
@@ -45,30 +45,31 @@ impl FieldMap {
     }
 }
 
-struct Schema {
-    ty: Py<PyType>,
+pub(crate) struct Schema {
+    pub(crate) ty: Py<PyType>,
     mro: Py<PyTuple>,
     checks: Vec<Check>,
-    fields: Vec<Field>,
-    field_indices: HashMap<String, usize>,
-    attributes: [bool; 4],
+    pub(crate) fields: Vec<Field>,
+    pub(crate) field_indices: HashMap<String, usize>,
+    pub(crate) attributes: [bool; 4],
     location_defaults: [Option<Py<PyAny>>; 4],
 }
 
 #[pyclass(frozen)]
 pub struct LocationPlan {
     guard_count: usize,
-    schemas: Vec<Schema>,
-    indices: HashMap<usize, usize>,
-    scalars: HashSet<usize>,
-    assert_index: usize,
-    keys: [Py<PyString>; 4],
+    pub(crate) schemas: Vec<Schema>,
+    pub(crate) indices: HashMap<usize, usize>,
+    pub(crate) scalars: HashSet<usize>,
+    pub(crate) assert_index: usize,
+    pub(crate) keys: [Py<PyString>; 4],
     field_maps: Vec<FieldMap>,
+    rewriter: crate::rewriter::RewriterAssets,
 }
 
 // Call only for exact AST instances after validating their stock dictionary
 // descriptor. GenericGetDict must never be used on class objects.
-fn dictionary<'py>(
+pub(crate) fn dictionary<'py>(
     py: Python<'py>,
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -150,7 +151,11 @@ impl Schema {
         Ok(true)
     }
 
-    fn values<'py>(&self, py: Python<'py>, dict: &Bound<'py, PyDict>) -> Option<NodeValues<'py>> {
+    pub(crate) fn values<'py>(
+        &self,
+        py: Python<'py>,
+        dict: &Bound<'py, PyDict>,
+    ) -> Option<NodeValues<'py>> {
         let mut fields: Vec<_> = self
             .fields
             .iter()
@@ -200,7 +205,7 @@ struct Write<'py> {
 
 #[pymethods]
 impl LocationPlan {
-    fn valid_classes(&self, py: Python<'_>) -> PyResult<bool> {
+    pub(crate) fn valid_classes(&self, py: Python<'_>) -> PyResult<bool> {
         if !self.field_maps.iter().all(|mapping| mapping.valid(py)) {
             return Ok(false);
         }
@@ -212,6 +217,15 @@ impl LocationPlan {
             }
         }
         Ok(true)
+    }
+
+    fn rewrite_module<'py>(
+        &self,
+        py: Python<'py>,
+        module: &Bound<'py, PyAny>,
+        is_920: bool,
+    ) -> PyResult<Option<usize>> {
+        self.rewriter.rewrite_module(py, self, module, is_920)
     }
 
     fn fill_batches<'py>(&self, py: Python<'py>, batches: &Bound<'py, PyAny>) -> PyResult<bool> {
@@ -524,13 +538,16 @@ pub fn location_plan(
             items,
         });
     }
+    let keys: [Py<PyString>; 4] = std::array::from_fn(|i| PyString::new(py, LOCATIONS[i]).unbind());
+    let rewriter = crate::rewriter::RewriterAssets::new(py, &schemas, &keys)?;
     Ok(LocationPlan {
         guard_count: guards.len(),
         schemas,
         indices,
         scalars,
         assert_index,
-        keys: std::array::from_fn(|i| PyString::new(py, LOCATIONS[i]).unbind()),
+        keys,
         field_maps,
+        rewriter,
     })
 }

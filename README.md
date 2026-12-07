@@ -2,8 +2,8 @@
 
 Guarded Rust-powered acceleration for pytest, targeting large batches of
 duplicate ASCII parameter IDs and many explicit sibling test-file arguments.
-On supported CPython 3.14 environments, it also batches assertion-location updates
-during test-file rewriting.
+On supported CPython 3.14 environments, it also rewrites freshly parsed assertion ASTs
+and stamps generated node locations in a single native Rust pass.
 Suites with unique IDs, small batches, ordinary directory arguments, or time spent
 mainly importing dependencies and running fixtures/tests can see little gain or
 overhead. See the [measured results](#performance-evidence).
@@ -39,7 +39,7 @@ glibc/musl on x86-64/x86/ARM64. See the [platform matrix](CONTRIBUTING.md#platfo
 Other platforms can install the universal Python wheel: it retains the guarded
 directory optimization on supported Linux/macOS environments and uses stock IDs.
 
-ID, directory and assertion-location acceleration stay disabled when `--boorst` is omitted and `PYTEST_BOORST=1` is unset. Use
+ID, directory and assertion-rewriting acceleration stay disabled when `--boorst` is omitted and `PYTEST_BOORST=1` is unset. Use
 `-p no:boorst` to prevent plugin loading; uninstalling the package restores ordinary
 pytest behavior. If plugin autoload is disabled, load it explicitly with
 `pytest -p boorst --boorst -q tests/`.
@@ -100,34 +100,35 @@ stock discovery because directory reuse has not been validated there; this does
 not establish a Windows-specific defect. Plugins inspecting discarded collectors or pytest's private
 collection-cache layout are outside this guarded compatibility boundary.
 
-On **pytest 9.1.1 and 9.2.0 and GIL-enabled CPython 3.14**, `--boorst` also fills generated
-assertion-node locations in Rust batches at module boundaries. Pytest constructs
-the assertion code as usual; batching reduces crossings into the native helper.
+On **pytest 9.1.1 and 9.2.0 and GIL-enabled CPython 3.14**, `--boorst` also executes
+the cold-cache AST assertion rewrite pass and stamps generated assertion-node locations
+directly in Rust at module boundaries, falling back to module-batched location updates
+or stock rewriting when needed.
 Plugin installation stays on lightweight standby until a module actually needs
 rewriting, avoiding source-compilation overhead when bytecode caches are warm.
 On Linux and macOS under `PYTHONDONTWRITEBYTECODE=1` with local `popen` `pytest-xdist`
 workers (`>= 2` workers and `>= 16` cold candidate test files), workers shard
-pre-warming and share rewritten module code through a session-scoped `0700`
-temporary directory cleaned up when the session ends, without writing `.pyc` files to
-the project tree; modules that raise syntax errors or emit rewrite/parse warnings
-bypass the ephemeral cache so every worker executes stock diagnostics.
-The adapter handles verified fresh-file rewriting through a private rewriter
-subclass. Pytest's global rewriter class and direct `rewrite_asserts` calls retain
+pre-warming through the same native Rust rewriter and share rewritten module code
+through a session-scoped `0700` temporary directory cleaned up when the session ends,
+without writing `.pyc` files to the project tree; modules that raise syntax errors or
+emit rewrite/parse warnings bypass the ephemeral cache so every worker executes stock
+diagnostics.
+Pytest's global rewriter class and direct `rewrite_asserts` calls retain
 their usual behavior.
 
 Modified source/runtime code, custom AST classes or metadata, `sys.settrace` or
 `sys.setprofile` instrumentation, non-coverage `sys.monitoring` tools, local
 monitoring events on rewriter/AST helpers, unsupported configuration and
-unavailable native helpers use stock location updates. Standard `coverage.py`
+unavailable native helpers use stock assertion rewriting. Standard `coverage.py`
 execution on CPython 3.14 (`sys.monitoring` `PY_START` without tracing pytest or
-stdlib AST internals) remains eligible for native batching and preserves line and
+stdlib AST internals) remains eligible for native rewriting and preserves line and
 branch coverage arcs. The assertion-pass hook uses stock rewriting; tuple-assertion
-warnings flush pending locations before continuing with stock updates. Native
-declines replay stock locations. Other pytest/Python versions retain their existing
-ID/discovery paths and stock assertion rewriting. The summary reports the assertion
-adapter's status and reason, native batches, assertions, fallback batches, and any
-ephemeral cross-worker cache hits.
-This batching path has no universal speedup guarantee.
+warnings decline atomic native module rewriting before mutation so stock warning
+diagnostics execute unchanged. Native declines fall back to stock locations. Other
+pytest/Python versions retain their existing ID/discovery paths and stock assertion
+rewriting. The summary reports the assertion adapter's status and reason, native
+batches, assertions, fallback batches, and any ephemeral cross-worker cache hits.
+This native rewriting path has no universal speedup guarantee.
 
 These paths use narrowly guarded private pytest methods. The tested compatibility
 boundary does not establish compatibility with every possible third-party plugin
@@ -305,6 +306,13 @@ enabled with `-n 8` (79.33% less), and 19.9630 s stock versus 8.5770 s enabled w
 `-n 8 --cov --cov-branch` (57.04% less), while extended directory discovery and
 `--ignore` indexing reduced `-n 4 --junitxml` runs of 64 explicit files in a
 1,024-file directory from 10.5001 s stock to 1.9877 s (81.07% less).
+In 0.1.5, moving the cold-cache AST assertion rewrite pass itself into a single-pass
+native Rust rewriter reduced serial cold `PYTHONDONTWRITEBYTECODE=1` full runs of a
+64-module, 8,192-assertion realistic suite (boolean short-circuits, calls, chained
+comparisons, walrus operands, attributes, subscripts, and custom messages) from
+5.5289 s stock and 4.6359 s on 0.1.3 to 2.3606 s (57.30% less than stock, 49.08% less
+than 0.1.3), and reduced `-n 4` runs of the same suite from 10.3739 s stock and
+3.7732 s on 0.1.3 to 1.7772 s (82.87% less than stock, 52.90% less than 0.1.3).
 See [raw evidence and limits](RESULTS.md#assertion-location-batching).
 
 Most ID savings come from the algorithm: the optimized Python comparison took
