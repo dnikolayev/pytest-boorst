@@ -1,6 +1,7 @@
 //! Guarded single-pass CPython 3.14 AST assertion rewriter for pytest 9.1.1 and 9.2.0.
-use crate::locations::{LocationPlan, MAX_BATCH_VISITS, MAX_DEPTH, Schema, dictionary};
-use pyo3::exceptions::PyValueError;
+#![allow(clippy::collapsible_if)]
+
+use crate::locations::{LocationPlan, MAX_BATCH_VISITS, MAX_DEPTH, Schema, coordinate, dictionary};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple};
@@ -109,19 +110,22 @@ struct ConstPool {
     int_one: Py<PyInt>,
 }
 
+struct Markers<'py> {
+    ctx_load: Bound<'py, PyAny>,
+    ctx_store: Bound<'py, PyAny>,
+    op_and: Bound<'py, PyAny>,
+    op_or: Bound<'py, PyAny>,
+    op_not: Bound<'py, PyAny>,
+    op_in: Bound<'py, PyAny>,
+    op_mod: Bound<'py, PyAny>,
+    op_add: Bound<'py, PyAny>,
+}
+
 pub(crate) struct RewriterAssets {
     ast_tp_new: ffi::newfunc,
     empty_tuple: Py<PyTuple>,
     keys: FieldKeys,
     consts: ConstPool,
-    ctx_load: Py<PyAny>,
-    ctx_store: Py<PyAny>,
-    op_and: Py<PyAny>,
-    op_or: Py<PyAny>,
-    op_not: Py<PyAny>,
-    op_in: Py<PyAny>,
-    op_mod: Py<PyAny>,
-    op_add: Py<PyAny>,
     module_idx: usize,
     expr_stmt_idx: usize,
     import_from_idx: usize,
@@ -160,8 +164,13 @@ pub(crate) struct RewriterAssets {
     dict_idx: usize,
     if_exp_idx: usize,
     load_idx: usize,
+    store_idx: usize,
     and_idx: usize,
     or_idx: usize,
+    not_idx: usize,
+    in_idx: usize,
+    mod_idx: usize,
+    add_idx: usize,
     unary_ops: Vec<Option<&'static str>>,
     bin_ops: Vec<Option<&'static str>>,
 }
@@ -257,8 +266,13 @@ enum PlanOp<'py> {
 }
 
 enum ContainerWork<'py> {
-    Node(Bound<'py, PyAny>, usize),
+    Node(Bound<'py, PyAny>, usize, usize),
     PopScope,
+}
+
+enum RetainedWork<'py> {
+    Visit(Bound<'py, PyAny>, usize),
+    Exit(usize),
 }
 
 struct VisitOut<'py> {
@@ -318,58 +332,140 @@ fn walrus_in_later(id: &str, later: &[ExprNode<'_>]) -> bool {
 }
 
 impl RewriterAssets {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         py: Python<'_>,
         schemas: &[Schema],
         loc_keys: &[Py<PyString>; 4],
-    ) -> PyResult<Self> {
+    ) -> PyResult<Option<Self>> {
         let mut by_name = HashMap::with_capacity(schemas.len());
         for (idx, schema) in schemas.iter().enumerate() {
             let name = schema.ty.bind(py).name()?.to_str()?.to_owned();
             by_name.insert(name, idx);
         }
-        let get = |name: &str| -> PyResult<usize> {
-            by_name
-                .get(name)
-                .copied()
-                .ok_or_else(|| PyValueError::new_err(format!("missing AST schema {name}")))
-        };
+        let get = |name: &str| -> Option<usize> { by_name.get(name).copied() };
 
-        let ast_idx = get("AST")?;
+        let Some(ast_idx) = get("AST") else {
+            return Ok(None);
+        };
         let raw_new = unsafe {
             ffi::PyType_GetSlot(schemas[ast_idx].ty.bind(py).as_type_ptr(), ffi::Py_tp_new)
         };
         if raw_new.is_null() {
-            return Err(PyValueError::new_err("missing AST tp_new slot"));
+            return Ok(None);
         }
         let ast_tp_new: ffi::newfunc = unsafe { std::mem::transmute(raw_new) };
         let empty_tuple = PyTuple::empty(py).unbind();
 
-        let load_idx = get("Load")?;
-        let store_idx = get("Store")?;
-        let and_idx = get("And")?;
-        let or_idx = get("Or")?;
-        let not_idx = get("Not")?;
-        let in_idx = get("In")?;
-        let mod_idx = get("Mod")?;
-        let add_idx = get("Add")?;
-
-        let ctx_load = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[load_idx])?.unbind();
-        let ctx_store = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[store_idx])?.unbind();
-        let op_and = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[and_idx])?.unbind();
-        let op_or = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[or_idx])?.unbind();
-        let op_not = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[not_idx])?.unbind();
-        let op_in = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[in_idx])?.unbind();
-        let op_mod = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[mod_idx])?.unbind();
-        let op_add = alloc_raw(py, ast_tp_new, &empty_tuple, &schemas[add_idx])?.unbind();
+        let (
+            Some(load_idx),
+            Some(store_idx),
+            Some(and_idx),
+            Some(or_idx),
+            Some(not_idx),
+            Some(in_idx),
+            Some(mod_idx),
+            Some(add_idx),
+            Some(module_idx),
+            Some(expr_stmt_idx),
+            Some(import_from_idx),
+            Some(import_idx),
+            Some(alias_idx),
+            Some(func_def_idx),
+            Some(async_func_def_idx),
+            Some(class_def_idx),
+            Some(for_idx),
+            Some(async_for_idx),
+            Some(while_idx),
+            Some(if_idx),
+            Some(with_idx),
+            Some(async_with_idx),
+            Some(match_idx),
+            Some(match_case_idx),
+            Some(try_idx),
+            Some(try_star_idx),
+            Some(except_handler_idx),
+            Some(assert_idx),
+            Some(assign_idx),
+            Some(raise_idx),
+            Some(constant_idx),
+            Some(name_idx),
+            Some(named_expr_idx),
+            Some(bool_op_idx),
+            Some(unary_op_idx),
+            Some(bin_op_idx),
+            Some(call_idx),
+            Some(keyword_idx),
+            Some(starred_idx),
+            Some(attribute_idx),
+            Some(compare_idx),
+            Some(tuple_idx),
+            Some(list_idx),
+            Some(dict_idx),
+            Some(if_exp_idx),
+        ) = (
+            get("Load"),
+            get("Store"),
+            get("And"),
+            get("Or"),
+            get("Not"),
+            get("In"),
+            get("Mod"),
+            get("Add"),
+            get("Module"),
+            get("Expr"),
+            get("ImportFrom"),
+            get("Import"),
+            get("alias"),
+            get("FunctionDef"),
+            get("AsyncFunctionDef"),
+            get("ClassDef"),
+            get("For"),
+            get("AsyncFor"),
+            get("While"),
+            get("If"),
+            get("With"),
+            get("AsyncWith"),
+            get("Match"),
+            get("match_case"),
+            get("Try"),
+            get("TryStar"),
+            get("ExceptHandler"),
+            get("Assert"),
+            get("Assign"),
+            get("Raise"),
+            get("Constant"),
+            get("Name"),
+            get("NamedExpr"),
+            get("BoolOp"),
+            get("UnaryOp"),
+            get("BinOp"),
+            get("Call"),
+            get("keyword"),
+            get("Starred"),
+            get("Attribute"),
+            get("Compare"),
+            get("Tuple"),
+            get("List"),
+            get("Dict"),
+            get("IfExp"),
+        )
+        else {
+            return Ok(None);
+        };
 
         let mut unary_ops = vec![None; schemas.len()];
         for (name, prefix) in UNARYOPS {
-            unary_ops[get(name)?] = Some(prefix);
+            let Some(op_idx) = get(name) else {
+                return Ok(None);
+            };
+            unary_ops[op_idx] = Some(prefix);
         }
         let mut bin_ops = vec![None; schemas.len()];
         for (name, symbol) in BINOPS {
-            bin_ops[get(name)?] = Some(symbol);
+            let Some(op_idx) = get(name) else {
+                return Ok(None);
+            };
+            bin_ops[op_idx] = Some(symbol);
         }
 
         let intern = |s: &str| PyString::intern(py, s).unbind();
@@ -445,61 +541,111 @@ impl RewriterAssets {
             int_one: 1i32.into_pyobject(py)?.unbind(),
         };
 
-        Ok(Self {
+        Ok(Some(Self {
             ast_tp_new,
             empty_tuple,
             keys,
             consts,
-            ctx_load,
-            ctx_store,
-            op_and,
-            op_or,
-            op_not,
-            op_in,
-            op_mod,
-            op_add,
-            module_idx: get("Module")?,
-            expr_stmt_idx: get("Expr")?,
-            import_from_idx: get("ImportFrom")?,
-            import_idx: get("Import")?,
-            alias_idx: get("alias")?,
-            func_def_idx: get("FunctionDef")?,
-            async_func_def_idx: get("AsyncFunctionDef")?,
-            class_def_idx: get("ClassDef")?,
-            for_idx: get("For")?,
-            async_for_idx: get("AsyncFor")?,
-            while_idx: get("While")?,
-            if_idx: get("If")?,
-            with_idx: get("With")?,
-            async_with_idx: get("AsyncWith")?,
-            match_idx: get("Match")?,
-            match_case_idx: get("match_case")?,
-            try_idx: get("Try")?,
-            try_star_idx: get("TryStar")?,
-            except_handler_idx: get("ExceptHandler")?,
-            assert_idx: get("Assert")?,
-            assign_idx: get("Assign")?,
-            raise_idx: get("Raise")?,
-            constant_idx: get("Constant")?,
-            name_idx: get("Name")?,
-            named_expr_idx: get("NamedExpr")?,
-            bool_op_idx: get("BoolOp")?,
-            unary_op_idx: get("UnaryOp")?,
-            bin_op_idx: get("BinOp")?,
-            call_idx: get("Call")?,
-            keyword_idx: get("keyword")?,
-            starred_idx: get("Starred")?,
-            attribute_idx: get("Attribute")?,
-            compare_idx: get("Compare")?,
-            tuple_idx: get("Tuple")?,
-            list_idx: get("List")?,
-            dict_idx: get("Dict")?,
-            if_exp_idx: get("IfExp")?,
+            module_idx,
+            expr_stmt_idx,
+            import_from_idx,
+            import_idx,
+            alias_idx,
+            func_def_idx,
+            async_func_def_idx,
+            class_def_idx,
+            for_idx,
+            async_for_idx,
+            while_idx,
+            if_idx,
+            with_idx,
+            async_with_idx,
+            match_idx,
+            match_case_idx,
+            try_idx,
+            try_star_idx,
+            except_handler_idx,
+            assert_idx,
+            assign_idx,
+            raise_idx,
+            constant_idx,
+            name_idx,
+            named_expr_idx,
+            bool_op_idx,
+            unary_op_idx,
+            bin_op_idx,
+            call_idx,
+            keyword_idx,
+            starred_idx,
+            attribute_idx,
+            compare_idx,
+            tuple_idx,
+            list_idx,
+            dict_idx,
+            if_exp_idx,
             load_idx,
+            store_idx,
             and_idx,
             or_idx,
+            not_idx,
+            in_idx,
+            mod_idx,
+            add_idx,
             unary_ops,
             bin_ops,
+        }))
+    }
+
+    fn alloc_markers<'py>(&self, py: Python<'py>, plan: &LocationPlan) -> PyResult<Markers<'py>> {
+        Ok(Markers {
+            ctx_load: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.load_idx],
+            )?,
+            ctx_store: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.store_idx],
+            )?,
+            op_and: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.and_idx],
+            )?,
+            op_or: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.or_idx],
+            )?,
+            op_not: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.not_idx],
+            )?,
+            op_in: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.in_idx],
+            )?,
+            op_mod: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.mod_idx],
+            )?,
+            op_add: alloc_raw(
+                py,
+                self.ast_tp_new,
+                &self.empty_tuple,
+                &plan.schemas[self.add_idx],
+            )?,
         })
     }
 
@@ -583,12 +729,13 @@ impl RewriterAssets {
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
+        markers: &Markers<'py>,
         id_ptr: *mut ffi::PyObject,
         loc: &Loc<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (obj, dict) = self.alloc(py, plan, self.name_idx)?;
         set_attr(&dict, &self.keys.id, id_ptr)?;
-        set_attr(&dict, &self.keys.ctx, self.ctx_load.as_ptr())?;
+        set_attr(&dict, &self.keys.ctx, markers.ctx_load.as_ptr())?;
         self.stamp_loc(&dict, loc)?;
         Ok(obj)
     }
@@ -598,12 +745,13 @@ impl RewriterAssets {
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
+        markers: &Markers<'py>,
         id_ptr: *mut ffi::PyObject,
         loc: &Loc<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (obj, dict) = self.alloc(py, plan, self.name_idx)?;
         set_attr(&dict, &self.keys.id, id_ptr)?;
-        set_attr(&dict, &self.keys.ctx, self.ctx_store.as_ptr())?;
+        set_attr(&dict, &self.keys.ctx, markers.ctx_store.as_ptr())?;
         self.stamp_loc(&dict, loc)?;
         Ok(obj)
     }
@@ -643,6 +791,7 @@ impl RewriterAssets {
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
+        markers: &Markers<'py>,
         val_ptr: *mut ffi::PyObject,
         attr_ptr: *mut ffi::PyObject,
         loc: &Loc<'py>,
@@ -650,7 +799,7 @@ impl RewriterAssets {
         let (obj, dict) = self.alloc(py, plan, self.attribute_idx)?;
         set_attr(&dict, &self.keys.value, val_ptr)?;
         set_attr(&dict, &self.keys.attr, attr_ptr)?;
-        set_attr(&dict, &self.keys.ctx, self.ctx_load.as_ptr())?;
+        set_attr(&dict, &self.keys.ctx, markers.ctx_load.as_ptr())?;
         self.stamp_loc(&dict, loc)?;
         Ok(obj)
     }
@@ -678,13 +827,21 @@ impl RewriterAssets {
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
+        markers: &Markers<'py>,
         helper_name: &Py<PyString>,
         args: &[Bound<'py, PyAny>],
         loc: &Loc<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py_name = self.make_name_load(py, plan, self.consts.pytest_ar.as_ptr(), loc)?;
-        let attr =
-            self.make_attribute_load(py, plan, py_name.as_ptr(), helper_name.as_ptr(), loc)?;
+        let py_name =
+            self.make_name_load(py, plan, markers, self.consts.pytest_ar.as_ptr(), loc)?;
+        let attr = self.make_attribute_load(
+            py,
+            plan,
+            markers,
+            py_name.as_ptr(),
+            helper_name.as_ptr(),
+            loc,
+        )?;
         let args_list = PyList::new(py, args)?;
         let kw_list = PyList::empty(py);
         self.make_call(py, plan, attr.as_ptr(), &args_list, &kw_list, loc)
@@ -695,11 +852,20 @@ impl RewriterAssets {
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
+        markers: &Markers<'py>,
         builtin_name: &Py<PyString>,
         loc: &Loc<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let b_name = self.make_name_load(py, plan, self.consts.py_builtins.as_ptr(), loc)?;
-        self.make_attribute_load(py, plan, b_name.as_ptr(), builtin_name.as_ptr(), loc)
+        let b_name =
+            self.make_name_load(py, plan, markers, self.consts.py_builtins.as_ptr(), loc)?;
+        self.make_attribute_load(
+            py,
+            plan,
+            markers,
+            b_name.as_ptr(),
+            builtin_name.as_ptr(),
+            loc,
+        )
     }
 
     pub(crate) fn rewrite_module<'py>(
@@ -751,6 +917,18 @@ impl RewriterAssets {
         }
         let mod_body = body_any.cast::<PyList>()?;
         if mod_body.is_empty() {
+            let mut empty_visits = 0usize;
+            if !self.preflight_other_container_fields(
+                py,
+                plan,
+                mod_schema,
+                &mod_fields,
+                &["body"],
+                0,
+                &mut empty_visits,
+            )? {
+                return Ok(None);
+            }
             return Ok(Some(0));
         }
 
@@ -770,28 +948,29 @@ impl RewriterAssets {
                 let Some((expr_fields, _)) = expr_schema.values(py, &stmt_dict) else {
                     return Ok(None);
                 };
-                if let Some(val) = field_by_name(expr_schema, &expr_fields, "value")
-                    && plan.indices.get(&(val.get_type_ptr() as usize)) == Some(&self.constant_idx)
-                {
-                    let Some(c_dict) = dictionary(py, val)? else {
-                        return Ok(None);
-                    };
-                    let c_schema = &plan.schemas[self.constant_idx];
-                    let Some((c_fields, _)) = c_schema.values(py, &c_dict) else {
-                        return Ok(None);
-                    };
-                    if let Some(c_val) = field_by_name(c_schema, &c_fields, "value")
-                        && c_val.is_exact_instance_of::<PyString>()
+                if let Some(val) = field_by_name(expr_schema, &expr_fields, "value") {
+                    if plan.indices.get(&(val.get_type_ptr() as usize)) == Some(&self.constant_idx)
                     {
-                        let Ok(doc_str) = c_val.cast::<PyString>()?.to_str() else {
+                        let Some(c_dict) = dictionary(py, val)? else {
                             return Ok(None);
                         };
-                        if doc_str.contains("PYTEST_DONT_REWRITE") {
-                            return Ok(Some(0));
+                        let c_schema = &plan.schemas[self.constant_idx];
+                        let Some((c_fields, _)) = c_schema.values(py, &c_dict) else {
+                            return Ok(None);
+                        };
+                        if let Some(c_val) = field_by_name(c_schema, &c_fields, "value") {
+                            if c_val.is_exact_instance_of::<PyString>() {
+                                let Ok(doc_str) = c_val.cast::<PyString>()?.to_str() else {
+                                    return Ok(None);
+                                };
+                                if doc_str.contains("PYTEST_DONT_REWRITE") {
+                                    return Ok(Some(0));
+                                }
+                                expect_docstring = false;
+                                pos += 1;
+                                continue;
+                            }
                         }
-                        expect_docstring = false;
-                        pos += 1;
-                        continue;
                     }
                 }
             } else if stmt_idx == self.import_from_idx {
@@ -877,25 +1056,28 @@ impl RewriterAssets {
             l0.cast::<PyInt>()?.clone()
         };
 
-        // Phase 1: Atomic preflight over statement containers and Assert subtrees.
+        // Phase 1: Atomic preflight over statement containers, retained fields, and Assert trees.
         let mut ops = Vec::<PlanOp<'py>>::new();
         let mut total_visits = 0usize;
         let mut seen_named_exprs = HashSet::<usize>::new();
-        let mut stack = vec![ContainerWork::Node(module.clone(), self.module_idx)];
+        let mut stack = vec![ContainerWork::Node(module.clone(), self.module_idx, 0)];
         let mut seen_containers = HashSet::<usize>::new();
 
         while let Some(work) = stack.pop() {
-            let (node, schema_idx) = match work {
+            let (node, schema_idx, depth) = match work {
                 ContainerWork::PopScope => {
                     if !is_920 {
                         ops.push(PlanOp::PopScope);
                     }
                     continue;
                 }
-                ContainerWork::Node(node, idx) => (node, idx),
+                ContainerWork::Node(node, idx, depth) => (node, idx, depth),
             };
-            total_visits += 1;
-            if total_visits > MAX_BATCH_VISITS || !seen_containers.insert(node.as_ptr() as usize) {
+            total_visits = total_visits.saturating_add(1);
+            if depth > MAX_DEPTH
+                || total_visits > MAX_BATCH_VISITS
+                || !seen_containers.insert(node.as_ptr() as usize)
+            {
                 return Ok(None);
             }
             if self.is_scope_node(schema_idx) {
@@ -914,14 +1096,26 @@ impl RewriterAssets {
                 d
             };
             let schema = &plan.schemas[schema_idx];
-            let Some((fields, _)) = schema.values(py, &dict) else {
+            let Some((fields, locs)) = schema.values(py, &dict) else {
                 return Ok(None);
             };
+            if locs.iter().flatten().any(|v| !coordinate(v)) {
+                return Ok(None);
+            }
 
-            // Process statement lists and nested containers in exact _fields order,
-            // pushing child containers onto a local Vec and extending stack so LIFO matches Python.
             let mut pushed_children = Vec::<ContainerWork<'py>>::new();
             if schema_idx == self.module_idx {
+                if !self.preflight_other_container_fields(
+                    py,
+                    plan,
+                    schema,
+                    &fields,
+                    &["body"],
+                    depth,
+                    &mut total_visits,
+                )? {
+                    return Ok(None);
+                }
                 self.preflight_stmt_list(
                     py,
                     plan,
@@ -929,6 +1123,7 @@ impl RewriterAssets {
                     StmtField::Body,
                     field_by_name(schema, &fields, "body"),
                     Some((pos, import_lineno.clone())),
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -943,6 +1138,17 @@ impl RewriterAssets {
                 || schema_idx == self.match_case_idx
                 || schema_idx == self.except_handler_idx
             {
+                if !self.preflight_other_container_fields(
+                    py,
+                    plan,
+                    schema,
+                    &fields,
+                    &["body"],
+                    depth,
+                    &mut total_visits,
+                )? {
+                    return Ok(None);
+                }
                 self.preflight_stmt_list(
                     py,
                     plan,
@@ -950,6 +1156,7 @@ impl RewriterAssets {
                     StmtField::Body,
                     field_by_name(schema, &fields, "body"),
                     None,
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -961,6 +1168,17 @@ impl RewriterAssets {
                 || schema_idx == self.while_idx
                 || schema_idx == self.if_idx
             {
+                if !self.preflight_other_container_fields(
+                    py,
+                    plan,
+                    schema,
+                    &fields,
+                    &["body", "orelse"],
+                    depth,
+                    &mut total_visits,
+                )? {
+                    return Ok(None);
+                }
                 self.preflight_stmt_list(
                     py,
                     plan,
@@ -968,6 +1186,7 @@ impl RewriterAssets {
                     StmtField::Body,
                     field_by_name(schema, &fields, "body"),
                     None,
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -981,6 +1200,7 @@ impl RewriterAssets {
                     StmtField::Orelse,
                     field_by_name(schema, &fields, "orelse"),
                     None,
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -988,6 +1208,17 @@ impl RewriterAssets {
                     &mut ops,
                 )?;
             } else if schema_idx == self.match_idx {
+                if !self.preflight_other_container_fields(
+                    py,
+                    plan,
+                    schema,
+                    &fields,
+                    &["cases"],
+                    depth,
+                    &mut total_visits,
+                )? {
+                    return Ok(None);
+                }
                 let Some(cases_any) = field_by_name(schema, &fields, "cases") else {
                     return Ok(None);
                 };
@@ -1000,9 +1231,24 @@ impl RewriterAssets {
                     {
                         return Ok(None);
                     }
-                    pushed_children.push(ContainerWork::Node(case_item, self.match_case_idx));
+                    pushed_children.push(ContainerWork::Node(
+                        case_item,
+                        self.match_case_idx,
+                        depth + 1,
+                    ));
                 }
             } else if schema_idx == self.try_idx || schema_idx == self.try_star_idx {
+                if !self.preflight_other_container_fields(
+                    py,
+                    plan,
+                    schema,
+                    &fields,
+                    &["body", "handlers", "orelse", "finalbody"],
+                    depth,
+                    &mut total_visits,
+                )? {
+                    return Ok(None);
+                }
                 self.preflight_stmt_list(
                     py,
                     plan,
@@ -1010,6 +1256,7 @@ impl RewriterAssets {
                     StmtField::Body,
                     field_by_name(schema, &fields, "body"),
                     None,
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -1028,7 +1275,11 @@ impl RewriterAssets {
                     {
                         return Ok(None);
                     }
-                    pushed_children.push(ContainerWork::Node(h_item, self.except_handler_idx));
+                    pushed_children.push(ContainerWork::Node(
+                        h_item,
+                        self.except_handler_idx,
+                        depth + 1,
+                    ));
                 }
                 self.preflight_stmt_list(
                     py,
@@ -1037,6 +1288,7 @@ impl RewriterAssets {
                     StmtField::Orelse,
                     field_by_name(schema, &fields, "orelse"),
                     None,
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -1050,6 +1302,7 @@ impl RewriterAssets {
                     StmtField::Finalbody,
                     field_by_name(schema, &fields, "finalbody"),
                     None,
+                    depth + 1,
                     is_920,
                     &mut total_visits,
                     &mut seen_named_exprs,
@@ -1058,14 +1311,14 @@ impl RewriterAssets {
                 )?;
             }
 
-            // Check if any inner preflight failed cleanly (signaled via sentinel total_visits == usize::MAX).
             if total_visits == usize::MAX {
                 return Ok(None);
             }
             stack.extend(pushed_children);
         }
 
-        // Phase 2: Execute validated rewrite plan in a single pass with inline location stamping.
+        // Phase 2: Allocate fresh per-module markers and execute validated rewrite plan.
+        let markers = self.alloc_markers(py, plan)?;
         let mut assert_count = 0usize;
         let mut scope_stack: Vec<HashMap<String, ExprNode<'py>>> = if is_920 {
             Vec::new()
@@ -1119,6 +1372,7 @@ impl RewriterAssets {
                                 self.rewrite_assert(
                                     py,
                                     plan,
+                                    &markers,
                                     *assert_ir,
                                     is_920,
                                     &mut scope_stack,
@@ -1142,6 +1396,129 @@ impl RewriterAssets {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn preflight_other_container_fields<'py>(
+        &self,
+        py: Python<'py>,
+        plan: &LocationPlan,
+        schema: &Schema,
+        fields: &[Option<Bound<'py, PyAny>>],
+        handled: &[&str],
+        depth: usize,
+        total_visits: &mut usize,
+    ) -> PyResult<bool> {
+        for (name, &idx) in &schema.field_indices {
+            if handled.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(Some(val)) = fields.get(idx) {
+                if !self.preflight_retained_value(py, plan, val, depth + 1, total_visits)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn preflight_retained_value<'py>(
+        &self,
+        py: Python<'py>,
+        plan: &LocationPlan,
+        value: &Bound<'py, PyAny>,
+        depth: usize,
+        total_visits: &mut usize,
+    ) -> PyResult<bool> {
+        if plan.indices.contains_key(&(value.get_type_ptr() as usize)) {
+            return self.preflight_retained_subtree(py, plan, value, depth, total_visits);
+        }
+        if value.is_exact_instance_of::<PyList>() {
+            for item in value.cast::<PyList>()?.iter() {
+                if plan.indices.contains_key(&(item.get_type_ptr() as usize)) {
+                    if !self.preflight_retained_subtree(py, plan, &item, depth, total_visits)? {
+                        return Ok(false);
+                    }
+                } else if !plan.scalars.contains(&(item.get_type_ptr() as usize)) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(plan.scalars.contains(&(value.get_type_ptr() as usize)))
+    }
+
+    fn preflight_retained_subtree<'py>(
+        &self,
+        py: Python<'py>,
+        plan: &LocationPlan,
+        root: &Bound<'py, PyAny>,
+        start_depth: usize,
+        total_visits: &mut usize,
+    ) -> PyResult<bool> {
+        let mut stack = vec![RetainedWork::Visit(root.clone(), start_depth)];
+        let mut active = HashSet::new();
+        while let Some(work) = stack.pop() {
+            let (node, depth) = match work {
+                RetainedWork::Exit(ptr) => {
+                    active.remove(&ptr);
+                    continue;
+                }
+                RetainedWork::Visit(node, depth) => (node, depth),
+            };
+            *total_visits = total_visits.saturating_add(1);
+            let ptr = node.as_ptr() as usize;
+            if depth > MAX_DEPTH || *total_visits > MAX_BATCH_VISITS || !active.insert(ptr) {
+                return Ok(false);
+            }
+            let Some(&idx) = plan.indices.get(&(node.get_type_ptr() as usize)) else {
+                return Ok(false);
+            };
+            if idx == self.assert_idx {
+                return Ok(false);
+            }
+            let schema = &plan.schemas[idx];
+            let Some(dict) = dictionary(py, &node)? else {
+                return Ok(false);
+            };
+            if schema.fields.is_empty() && !schema.attributes.iter().any(|present| *present) {
+                if !dict.is_empty() {
+                    return Ok(false);
+                }
+                active.remove(&ptr);
+                continue;
+            }
+            let Some((fields, locs)) = schema.values(py, &dict) else {
+                return Ok(false);
+            };
+            if locs.iter().flatten().any(|v| !coordinate(v)) {
+                return Ok(false);
+            }
+            let mut children = Vec::new();
+            for val in fields.into_iter().flatten() {
+                if plan.indices.contains_key(&(val.get_type_ptr() as usize)) {
+                    children.push(val);
+                } else if val.is_exact_instance_of::<PyList>() {
+                    for item in val.cast::<PyList>()?.iter() {
+                        if plan.indices.contains_key(&(item.get_type_ptr() as usize)) {
+                            children.push(item);
+                        } else if !plan.scalars.contains(&(item.get_type_ptr() as usize)) {
+                            return Ok(false);
+                        }
+                    }
+                } else if !plan.scalars.contains(&(val.get_type_ptr() as usize)) {
+                    return Ok(false);
+                }
+            }
+            stack.push(RetainedWork::Exit(ptr));
+            stack.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|child| RetainedWork::Visit(child, depth + 1)),
+            );
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn preflight_stmt_list<'py>(
         &self,
         py: Python<'py>,
@@ -1150,6 +1527,7 @@ impl RewriterAssets {
         field: StmtField,
         list_any: Option<&Bound<'py, PyAny>>,
         insert_imports: Option<(usize, Bound<'py, PyInt>)>,
+        depth: usize,
         is_920: bool,
         total_visits: &mut usize,
         seen_named_exprs: &mut HashSet<usize>,
@@ -1157,6 +1535,10 @@ impl RewriterAssets {
         ops: &mut Vec<PlanOp<'py>>,
     ) -> PyResult<()> {
         if *total_visits == usize::MAX {
+            return Ok(());
+        }
+        if depth > MAX_DEPTH {
+            *total_visits = usize::MAX;
             return Ok(());
         }
         let Some(list_any) = list_any else {
@@ -1185,6 +1567,7 @@ impl RewriterAssets {
                     py,
                     plan,
                     &child,
+                    depth,
                     is_920,
                     total_visits,
                     seen_named_exprs,
@@ -1197,7 +1580,10 @@ impl RewriterAssets {
                 items.push(StmtItem::Assert(Box::new(assert_ir)));
             } else {
                 if self.is_stmt_container(child_idx) {
-                    pushed_children.push(ContainerWork::Node(child.clone(), child_idx));
+                    pushed_children.push(ContainerWork::Node(child.clone(), child_idx, depth));
+                } else if !self.preflight_retained_subtree(py, plan, &child, depth, total_visits)? {
+                    *total_visits = usize::MAX;
+                    return Ok(());
                 }
                 items.push(StmtItem::Keep(child));
             }
@@ -1213,11 +1599,13 @@ impl RewriterAssets {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight_assert<'py>(
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
         assert_obj: &Bound<'py, PyAny>,
+        depth: usize,
         is_920: bool,
         total_visits: &mut usize,
         seen_named_exprs: &mut HashSet<usize>,
@@ -1257,7 +1645,7 @@ impl RewriterAssets {
             py,
             plan,
             test_any,
-            0,
+            depth + 1,
             is_920,
             total_visits,
             &mut active,
@@ -1267,24 +1655,25 @@ impl RewriterAssets {
             return Ok(None);
         };
 
-        let msg = if let Some(msg_any) = field_by_name(schema, &fields, "msg")
-            && !msg_any.is_none()
-        {
-            let mut msg_walrus = Vec::new();
-            if !self.preflight_generic_subtree(
-                py,
-                plan,
-                msg_any,
-                0,
-                total_visits,
-                &mut active,
-                &mut msg_walrus,
-            )? {
-                return Ok(None);
+        let msg = match field_by_name(schema, &fields, "msg") {
+            Some(msg_any) if !msg_any.is_none() => {
+                let mut msg_walrus = Vec::new();
+                if !self.preflight_generic_subtree(
+                    py,
+                    plan,
+                    msg_any,
+                    depth + 1,
+                    is_920,
+                    total_visits,
+                    &mut active,
+                    seen_named_exprs,
+                    &mut msg_walrus,
+                )? {
+                    return Ok(None);
+                }
+                Some(msg_any.clone())
             }
-            Some(msg_any.clone())
-        } else {
-            None
+            _ => None,
         };
 
         Ok(Some(AssertIr { loc, test, msg }))
@@ -1389,9 +1778,6 @@ impl RewriterAssets {
         }
 
         if idx == self.named_expr_idx {
-            if !is_920 && !seen_named_exprs.insert(node.as_ptr() as usize) {
-                return Ok(None);
-            }
             let Some(target_any) = field_by_name(schema, &fields, "target") else {
                 return Ok(None);
             };
@@ -1404,6 +1790,13 @@ impl RewriterAssets {
             let Some(target_dict) = dictionary(py, target_any)? else {
                 return Ok(None);
             };
+            if !is_920
+                && (!seen_named_exprs.insert(node.as_ptr() as usize)
+                    || !seen_named_exprs.insert(target_any.as_ptr() as usize)
+                    || !seen_named_exprs.insert(target_dict.as_ptr() as usize))
+            {
+                return Ok(None);
+            }
             let name_schema = &plan.schemas[self.name_idx];
             let Some((t_fields, t_locs)) = name_schema.values(py, &target_dict) else {
                 return Ok(None);
@@ -1441,8 +1834,10 @@ impl RewriterAssets {
                 plan,
                 val_any,
                 depth + 1,
+                is_920,
                 total_visits,
                 active,
+                seen_named_exprs,
                 &mut walrus_targets,
             )? {
                 return Ok(None);
@@ -1930,16 +2325,17 @@ impl RewriterAssets {
             }));
         }
 
-        // Generic expression (Constant, Subscript, List, Dict, Tuple, Set, JoinedStr,
-        // Slice, IfExp, Lambda, comprehensions, Await, etc.): validate all descendants.
+        // Generic expression: validate all descendants and collect nested walrus targets.
         for field_val in fields.into_iter().flatten() {
             if !self.preflight_field_value(
                 py,
                 plan,
                 &field_val,
                 depth + 1,
+                is_920,
                 total_visits,
                 active,
+                seen_named_exprs,
                 &mut walrus_targets,
             )? {
                 return Ok(None);
@@ -1961,8 +2357,10 @@ impl RewriterAssets {
         plan: &LocationPlan,
         value: &Bound<'py, PyAny>,
         depth: usize,
+        is_920: bool,
         total_visits: &mut usize,
         active: &mut HashSet<usize>,
+        seen_named_exprs: &mut HashSet<usize>,
         walrus_targets: &mut Vec<String>,
     ) -> PyResult<bool> {
         if plan.indices.contains_key(&(value.get_type_ptr() as usize)) {
@@ -1971,8 +2369,10 @@ impl RewriterAssets {
                 plan,
                 value,
                 depth,
+                is_920,
                 total_visits,
                 active,
+                seen_named_exprs,
                 walrus_targets,
             );
         }
@@ -1984,8 +2384,10 @@ impl RewriterAssets {
                         plan,
                         &item,
                         depth,
+                        is_920,
                         total_visits,
                         active,
+                        seen_named_exprs,
                         walrus_targets,
                     )? {
                         return Ok(false);
@@ -2006,8 +2408,10 @@ impl RewriterAssets {
         plan: &LocationPlan,
         node: &Bound<'py, PyAny>,
         depth: usize,
+        is_920: bool,
         total_visits: &mut usize,
         active: &mut HashSet<usize>,
+        seen_named_exprs: &mut HashSet<usize>,
         walrus_targets: &mut Vec<String>,
     ) -> PyResult<bool> {
         *total_visits = total_visits.saturating_add(1);
@@ -2020,8 +2424,10 @@ impl RewriterAssets {
             plan,
             node,
             depth,
+            is_920,
             total_visits,
             active,
+            seen_named_exprs,
             walrus_targets,
         );
         active.remove(&ptr);
@@ -2035,8 +2441,10 @@ impl RewriterAssets {
         plan: &LocationPlan,
         node: &Bound<'py, PyAny>,
         depth: usize,
+        is_920: bool,
         total_visits: &mut usize,
         active: &mut HashSet<usize>,
+        seen_named_exprs: &mut HashSet<usize>,
         walrus_targets: &mut Vec<String>,
     ) -> PyResult<bool> {
         let Some(&idx) = plan.indices.get(&(node.get_type_ptr() as usize)) else {
@@ -2068,6 +2476,13 @@ impl RewriterAssets {
             let Some(t_dict) = dictionary(py, target_any)? else {
                 return Ok(false);
             };
+            if !is_920
+                && (!seen_named_exprs.insert(node.as_ptr() as usize)
+                    || !seen_named_exprs.insert(target_any.as_ptr() as usize)
+                    || !seen_named_exprs.insert(t_dict.as_ptr() as usize))
+            {
+                return Ok(false);
+            }
             let name_schema = &plan.schemas[self.name_idx];
             let Some((t_fields, _)) = name_schema.values(py, &t_dict) else {
                 return Ok(false);
@@ -2089,8 +2504,10 @@ impl RewriterAssets {
                 plan,
                 &field_val,
                 depth + 1,
+                is_920,
                 total_visits,
                 active,
+                seen_named_exprs,
                 walrus_targets,
             )? {
                 return Ok(false);
@@ -2099,10 +2516,12 @@ impl RewriterAssets {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rewrite_assert<'py>(
         &self,
         py: Python<'py>,
         plan: &LocationPlan,
+        markers: &Markers<'py>,
         assert_ir: AssertIr<'py>,
         is_920: bool,
         scope_stack: &mut [HashMap<String, ExprNode<'py>>],
@@ -2112,6 +2531,7 @@ impl RewriterAssets {
             py,
             assets: self,
             plan,
+            markers,
             assert_loc: assert_ir.loc,
             is_920,
             counter: 0,
@@ -2129,7 +2549,7 @@ impl RewriterAssets {
 
         let top = ctx.visit(assert_ir.test, scope_map)?;
         let (neg_obj, neg_dict) = self.alloc(py, plan, self.unary_op_idx)?;
-        set_attr(&neg_dict, &self.keys.op, self.op_not.as_ptr())?;
+        set_attr(&neg_dict, &self.keys.op, markers.op_not.as_ptr())?;
         set_attr(&neg_dict, &self.keys.operand, top.expr.as_ptr())?;
         self.stamp_loc(&neg_dict, &ctx.assert_loc)?;
 
@@ -2137,6 +2557,7 @@ impl RewriterAssets {
             let call = self.make_helper(
                 py,
                 plan,
+                markers,
                 &self.consts.format_assertmsg,
                 &[msg_expr],
                 &ctx.assert_loc,
@@ -2156,7 +2577,7 @@ impl RewriterAssets {
         )?;
         let (tmpl_obj, tmpl_dict) = self.alloc(py, plan, self.bin_op_idx)?;
         set_attr(&tmpl_dict, &self.keys.left, assertmsg.as_ptr())?;
-        set_attr(&tmpl_dict, &self.keys.op, self.op_add.as_ptr())?;
+        set_attr(&tmpl_dict, &self.keys.op, markers.op_add.as_ptr())?;
         set_attr(&tmpl_dict, &self.keys.right, expl_const.as_ptr())?;
         self.stamp_loc(&tmpl_dict, &ctx.assert_loc)?;
 
@@ -2164,6 +2585,7 @@ impl RewriterAssets {
         let fmt_call = self.make_helper(
             py,
             plan,
+            markers,
             &self.consts.format_explanation,
             &[msg_name],
             &ctx.assert_loc,
@@ -2171,6 +2593,7 @@ impl RewriterAssets {
         let err_name = self.make_name_load(
             py,
             plan,
+            markers,
             self.consts.assertion_error.as_ptr(),
             &ctx.assert_loc,
         )?;
@@ -2205,6 +2628,7 @@ impl RewriterAssets {
                 store_targets.push(self.make_name_store(
                     py,
                     plan,
+                    markers,
                     var_py.as_ptr(),
                     &ctx.assert_loc,
                 )?);
@@ -2232,6 +2656,7 @@ struct AssertRewriter<'a, 'py> {
     py: Python<'py>,
     assets: &'a RewriterAssets,
     plan: &'a LocationPlan,
+    markers: &'a Markers<'py>,
     assert_loc: Loc<'py>,
     is_920: bool,
     counter: usize,
@@ -2264,9 +2689,13 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         expr_loc: &Loc<'py>,
     ) -> PyResult<(String, Bound<'py, PyAny>)> {
         let (var_str, var_py) = self.variable();
-        let store =
-            self.assets
-                .make_name_store(self.py, self.plan, var_py.as_ptr(), &self.assert_loc)?;
+        let store = self.assets.make_name_store(
+            self.py,
+            self.plan,
+            self.markers,
+            var_py.as_ptr(),
+            &self.assert_loc,
+        )?;
         let targets = PyList::new(self.py, [store])?;
         let assign_stmt = self.assets.make_assign(
             self.py,
@@ -2276,9 +2705,13 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
             &self.assert_loc,
         )?;
         self.statements.push(assign_stmt);
-        let load = self
-            .assets
-            .make_name_load(self.py, self.plan, var_py.as_ptr(), expr_loc)?;
+        let load = self.assets.make_name_load(
+            self.py,
+            self.plan,
+            self.markers,
+            var_py.as_ptr(),
+            expr_loc,
+        )?;
         Ok((var_str, load))
     }
 
@@ -2287,6 +2720,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         self.assets.make_helper(
             self.py,
             self.plan,
+            self.markers,
             &self.assets.consts.saferepr,
             std::slice::from_ref(expr),
             &self.assert_loc,
@@ -2343,7 +2777,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         set_attr(
             &form_dict,
             &self.assets.keys.op,
-            self.assets.op_mod.as_ptr(),
+            self.markers.op_mod.as_ptr(),
         )?;
         set_attr(&form_dict, &self.assets.keys.right, dict_obj.as_ptr())?;
         self.assets.stamp_loc(&form_dict, &self.assert_loc)?;
@@ -2355,9 +2789,13 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         } else {
             PyString::new(self.py, &format!("@py_format{idx}"))
         };
-        let store =
-            self.assets
-                .make_name_store(self.py, self.plan, fmt_var.as_ptr(), &self.assert_loc)?;
+        let store = self.assets.make_name_store(
+            self.py,
+            self.plan,
+            self.markers,
+            fmt_var.as_ptr(),
+            &self.assert_loc,
+        )?;
         let targets = PyList::new(self.py, [store])?;
         let assign_stmt = self.assets.make_assign(
             self.py,
@@ -2367,8 +2805,13 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
             &self.assert_loc,
         )?;
         self.expl_stmts.push(assign_stmt);
-        self.assets
-            .make_name_load(self.py, self.plan, fmt_var.as_ptr(), &self.assert_loc)
+        self.assets.make_name_load(
+            self.py,
+            self.plan,
+            self.markers,
+            fmt_var.as_ptr(),
+            &self.assert_loc,
+        )
     }
 
     fn visit_operand(
@@ -2384,9 +2827,11 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         }
         let before_len = self.format_stack.last().unwrap().len();
         let mut out = self.visit(operand, scope_map)?;
-        if let Some(ref id) = out.name_id
-            && walrus_in_later(id, later)
-        {
+        let needs_snap = match out.name_id {
+            Some(ref id) => walrus_in_later(id, later),
+            None => false,
+        };
+        if needs_snap {
             let (snap_id, snapshot) = self.assign(&out.expr, &op_loc)?;
             let current = self.format_stack.last().unwrap();
             let added_indices: Vec<usize> = (before_len..current.len()).collect();
@@ -2408,6 +2853,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         let locs_attr = self.assets.make_builtin(
             self.py,
             self.plan,
+            self.markers,
             &self.assets.consts.locals,
             &self.assert_loc,
         )?;
@@ -2424,7 +2870,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         let id_const =
             self.assets
                 .make_constant(self.py, self.plan, id_py.as_ptr(), &self.assert_loc)?;
-        let ops_list = PyList::new(self.py, [self.assets.op_in.bind(self.py)])?;
+        let ops_list = PyList::new(self.py, [&self.markers.op_in])?;
         let comps_list = PyList::new(self.py, [&locs_call])?;
         let (inlocs_obj, inlocs_dict) =
             self.assets
@@ -2441,6 +2887,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         let dorepr = self.assets.make_helper(
             self.py,
             self.plan,
+            self.markers,
             &self.assets.consts.should_repr_global_name,
             std::slice::from_ref(subject),
             &self.assert_loc,
@@ -2449,7 +2896,11 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
         let (test_obj, test_dict) =
             self.assets
                 .alloc(self.py, self.plan, self.assets.bool_op_idx)?;
-        set_attr(&test_dict, &self.assets.keys.op, self.assets.op_or.as_ptr())?;
+        set_attr(
+            &test_dict,
+            &self.assets.keys.op,
+            self.markers.op_or.as_ptr(),
+        )?;
         set_attr(&test_dict, &self.assets.keys.values, or_vals.as_ptr())?;
         self.assets.stamp_loc(&test_dict, &self.assert_loc)?;
 
@@ -2493,6 +2944,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     self.assets.make_name_load(
                         self.py,
                         self.plan,
+                        self.markers,
                         target_id_py.as_ptr(),
                         &self.assert_loc,
                     )?
@@ -2516,7 +2968,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 set_attr(
                     &list_dict,
                     &self.assets.keys.ctx,
-                    self.assets.ctx_load.as_ptr(),
+                    self.markers.ctx_load.as_ptr(),
                 )?;
                 self.assets.stamp_loc(&list_dict, &self.assert_loc)?;
 
@@ -2525,6 +2977,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let app = self.assets.make_attribute_load(
                     self.py,
                     self.plan,
+                    self.markers,
                     expl_list.as_ptr(),
                     self.assets.consts.append.as_ptr(),
                     &self.assert_loc,
@@ -2539,32 +2992,32 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let mut level_stmts = Vec::with_capacity(values.len());
                 let mut level_expls = Vec::with_capacity(values.len());
                 let mut conds = Vec::with_capacity(levels);
-
-                // In pytest 9.1.1, track direct Name ids seen in boolop.values[..i].
                 let mut seen_boolop_names: Vec<String> = Vec::new();
 
                 for i in 0..values.len() {
-                    if !self.is_920
-                        && i > 0
-                        && let ExprKind::Compare { left, .. } = &mut values[i].kind
-                        && let ExprKind::NamedExpr {
-                            target_dict,
-                            target_id,
-                            target_id_py,
-                        } = &mut left.kind
-                        && seen_boolop_names.iter().any(|prior| prior == target_id)
-                    {
-                        let orig_target = target_id.clone();
-                        let (temp_str, temp_py) = self.variable();
-                        set_attr(target_dict, &self.assets.keys.id, temp_py.as_ptr())?;
-                        *target_id = temp_str;
-                        *target_id_py = temp_py;
-                        scope_map.insert(orig_target, (**left).clone());
+                    if !self.is_920 && i > 0 {
+                        if let ExprKind::Compare { left, .. } = &mut values[i].kind {
+                            if let ExprKind::NamedExpr {
+                                target_dict,
+                                target_id,
+                                target_id_py,
+                            } = &mut left.kind
+                            {
+                                if seen_boolop_names.iter().any(|prior| prior == target_id) {
+                                    let orig_target = target_id.clone();
+                                    let (temp_str, temp_py) = self.variable();
+                                    set_attr(target_dict, &self.assets.keys.id, temp_py.as_ptr())?;
+                                    *target_id = temp_str;
+                                    *target_id_py = temp_py;
+                                    scope_map.insert(orig_target, (**left).clone());
+                                }
+                            }
+                        }
                     }
-                    if !self.is_920
-                        && let ExprKind::Name { ref id, .. } = values[i].kind
-                    {
-                        seen_boolop_names.push(id.clone());
+                    if !self.is_920 {
+                        if let ExprKind::Name { ref id, .. } = values[i].kind {
+                            seen_boolop_names.push(id.clone());
+                        }
                     }
 
                     let needs_snapshot = if self.is_920 {
@@ -2584,6 +3037,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     let store_res = self.assets.make_name_store(
                         self.py,
                         self.plan,
+                        self.markers,
                         res_var_py.as_ptr(),
                         &self.assert_loc,
                     )?;
@@ -2602,6 +3056,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                         let load_res = self.assets.make_name_load(
                             self.py,
                             self.plan,
+                            self.markers,
                             res_var_py.as_ptr(),
                             &assert_loc,
                         )?;
@@ -2643,7 +3098,11 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                             let (neg, neg_dict) =
                                 self.assets
                                     .alloc(self.py, self.plan, self.assets.unary_op_idx)?;
-                            set_attr(&neg_dict, &self.assets.keys.op, self.assets.op_not.as_ptr())?;
+                            set_attr(
+                                &neg_dict,
+                                &self.assets.keys.op,
+                                self.markers.op_not.as_ptr(),
+                            )?;
                             set_attr(&neg_dict, &self.assets.keys.operand, cond_base.as_ptr())?;
                             self.assets.stamp_loc(&neg_dict, &self.assert_loc)?;
                             neg
@@ -2657,7 +3116,6 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     level_expls.push(std::mem::take(&mut self.expl_stmts));
                 }
 
-                // Fold inner levels from deepest back to level 0.
                 for i in (1..=levels).rev() {
                     let inner_s = level_stmts.pop().unwrap();
                     let inner_e = level_expls.pop().unwrap();
@@ -2700,6 +3158,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let expl_template = self.assets.make_helper(
                     self.py,
                     self.plan,
+                    self.markers,
                     &self.assets.consts.format_boolop,
                     &[expl_list, is_or_const],
                     &self.assert_loc,
@@ -2709,6 +3168,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let final_res = self.assets.make_name_load(
                     self.py,
                     self.plan,
+                    self.markers,
                     res_var_py.as_ptr(),
                     &self.assert_loc,
                 )?;
@@ -2777,11 +3237,14 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
 
                 let args_len = args.len();
                 for (i, mut arg_node) in args.into_iter().enumerate() {
-                    if !self.is_920
-                        && let ExprKind::Name { ref id, .. } = arg_node.kind
-                        && let Some(overwritten) = scope_map.get(id)
-                    {
-                        arg_node = overwritten.clone();
+                    if !self.is_920 {
+                        let override_opt = match arg_node.kind {
+                            ExprKind::Name { ref id, .. } => scope_map.get(id).cloned(),
+                            _ => None,
+                        };
+                        if let Some(overwritten) = override_opt {
+                            arg_node = overwritten;
+                        }
                     }
                     let later = if self.is_920 { &operands[i + 1..] } else { &[] };
                     let (arg_out, _) = self.visit_operand(arg_node, later, scope_map)?;
@@ -2790,17 +3253,19 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 }
 
                 for (j, mut kw) in keywords.into_iter().enumerate() {
-                    if !self.is_920
-                        && let ExprKind::Name { ref id, .. } = kw.value.kind
-                        && let Some(overwritten) = scope_map.get(id)
-                    {
-                        let replacement = overwritten.clone();
-                        set_attr(
-                            &kw.kw_dict,
-                            &self.assets.keys.value,
-                            replacement.raw.as_ptr(),
-                        )?;
-                        kw.value = replacement;
+                    if !self.is_920 {
+                        let override_opt = match kw.value.kind {
+                            ExprKind::Name { ref id, .. } => scope_map.get(id).cloned(),
+                            _ => None,
+                        };
+                        if let Some(replacement) = override_opt {
+                            set_attr(
+                                &kw.kw_dict,
+                                &self.assets.keys.value,
+                                replacement.raw.as_ptr(),
+                            )?;
+                            kw.value = replacement;
+                        }
                     }
                     let later = if self.is_920 {
                         &operands[args_len + j + 1..]
@@ -2820,12 +3285,13 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     self.assets.stamp_loc(&kw_dict, &self.assert_loc)?;
                     new_kwargs.push(kw_obj);
 
-                    if let Some((arg_name, _)) = kw.arg
-                        && !arg_name.is_empty()
-                    {
-                        arg_expls.push(format!("{arg_name}={}", kw_out.expl));
-                    } else {
-                        arg_expls.push(format!("**{}", kw_out.expl));
+                    match kw.arg {
+                        Some((ref arg_name, _)) if !arg_name.is_empty() => {
+                            arg_expls.push(format!("{arg_name}={}", kw_out.expl));
+                        }
+                        _ => {
+                            arg_expls.push(format!("**{}", kw_out.expl));
+                        }
                     }
                 }
 
@@ -2873,6 +3339,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let new_attr = self.assets.make_attribute_load(
                     self.py,
                     self.plan,
+                    self.markers,
                     val_out.expr.as_ptr(),
                     attr_py.as_ptr(),
                     &loc,
@@ -2944,6 +3411,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     load_names.push(self.assets.make_name_load(
                         self.py,
                         self.plan,
+                        self.markers,
                         v_py.as_ptr(),
                         &self.assert_loc,
                     )?);
@@ -2951,6 +3419,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     store_names.push(self.assets.make_name_store(
                         self.py,
                         self.plan,
+                        self.markers,
                         v_py.as_ptr(),
                         &self.assert_loc,
                     )?);
@@ -2966,21 +3435,28 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let mut cur_expl = left_out.expl;
 
                 for (i, (op_obj, sym)) in ops.into_iter().enumerate() {
-                    if !self.is_920
-                        && let Some(ref left_id) = cur_name_id
-                        && let ExprKind::NamedExpr {
-                            target_dict,
-                            target_id,
-                            target_id_py,
-                        } = &mut comparators[i].kind
-                        && target_id == left_id
-                    {
-                        let orig_name = left_id.clone();
-                        let (temp_str, temp_py) = self.variable();
-                        set_attr(target_dict, &self.assets.keys.id, temp_py.as_ptr())?;
-                        *target_id = temp_str;
-                        *target_id_py = temp_py;
-                        scope_map.insert(orig_name, comparators[i].clone());
+                    if !self.is_920 {
+                        if let Some(ref left_id) = cur_name_id {
+                            let matched = match &comparators[i].kind {
+                                ExprKind::NamedExpr { target_id, .. } => target_id == left_id,
+                                _ => false,
+                            };
+                            if matched {
+                                let orig_name = left_id.clone();
+                                let (temp_str, temp_py) = self.variable();
+                                if let ExprKind::NamedExpr {
+                                    target_dict,
+                                    target_id,
+                                    target_id_py,
+                                } = &mut comparators[i].kind
+                                {
+                                    set_attr(target_dict, &self.assets.keys.id, temp_py.as_ptr())?;
+                                    *target_id = temp_str;
+                                    *target_id_py = temp_py;
+                                }
+                                scope_map.insert(orig_name, comparators[i].clone());
+                            }
+                        }
                     }
 
                     let next_node = comparators[i].clone();
@@ -3058,7 +3534,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     set_attr(
                         &t_dict,
                         &self.assets.keys.ctx,
-                        self.assets.ctx_load.as_ptr(),
+                        self.markers.ctx_load.as_ptr(),
                     )?;
                     self.assets.stamp_loc(&t_dict, &self.assert_loc)?;
                     Ok(t_obj)
@@ -3071,6 +3547,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                 let expl_call = self.assets.make_helper(
                     self.py,
                     self.plan,
+                    self.markers,
                     &self.assets.consts.call_reprcompare,
                     &[syms_t, loads_t, expls_t, results_t],
                     &self.assert_loc,
@@ -3081,7 +3558,7 @@ impl<'a, 'py> AssertRewriter<'a, 'py> {
                     let (b_obj, b_dict) =
                         self.assets
                             .alloc(self.py, self.plan, self.assets.bool_op_idx)?;
-                    set_attr(&b_dict, &self.assets.keys.op, self.assets.op_and.as_ptr())?;
+                    set_attr(&b_dict, &self.assets.keys.op, self.markers.op_and.as_ptr())?;
                     set_attr(&b_dict, &self.assets.keys.values, and_vals.as_ptr())?;
                     self.assets.stamp_loc(&b_dict, &self.assert_loc)?;
                     (b_obj, None)

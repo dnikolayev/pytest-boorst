@@ -1,12 +1,15 @@
 # pytest-boorst
 
-Guarded Rust-powered acceleration for pytest, targeting large batches of
-duplicate ASCII parameter IDs and many explicit sibling test-file arguments.
-On supported CPython 3.14 environments, it also rewrites freshly parsed assertion ASTs
-and stamps generated node locations in a single native Rust pass.
-Suites with unique IDs, small batches, ordinary directory arguments, or time spent
-mainly importing dependencies and running fixtures/tests can see little gain or
-overhead. See the [measured results](#performance-evidence).
+Guarded Rust-powered acceleration for pytest, targeting:
+
+- **Cold-cache AST assertion rewriting** — single-pass native Rust assertion AST rewriting and inline location stamping on verified CPython 3.14 (`pytest 9.1.1` / `9.2.0`), including `coverage.py` (`sys.monitoring`) branch-coverage runs.
+- **Multi-worker `PYTHONDONTWRITEBYTECODE=1` runs** — worker-sharded ephemeral rewritten-bytecode caching across local `pytest-xdist` workers on Linux and macOS without writing `.pyc` files into the project tree.
+- **Explicit file selection & large directories** — sibling directory-report reuse (including `pytest-xdist` workers and `--junitxml`) and pre-indexed `--ignore` / virtualenv filtering on Linux and macOS.
+- **Large duplicate parameter-ID batches** — linear ASCII parameter-ID deduplication in Rust across `pytest 7/8/9` on CPython `3.10–3.14`.
+
+Suites with warm bytecode caches, unique IDs, small batches, ordinary small-directory
+arguments, or time spent mainly importing heavy third-party dependencies and running
+fixtures/tests can see little gain or slight overhead. See the [measured results](#performance-evidence).
 
 Pytest keeps control of test collection, fixtures, execution, and reporting.
 Acceleration is opt-in and requires a recognized pytest implementation.
@@ -254,8 +257,9 @@ cargo test --locked --lib
 ```
 
 `uv.lock` and `Cargo.lock` pin the development environments. Maturin builds the
-PyO3 extension. GitHub CI installs built wheels and tests Python 3.10–3.14 on Linux,
-plus macOS and Windows smoke coverage, and rebuilds the source distribution.
+PyO3 extension (compatible with Rust `1.85+`, verified in CI). GitHub CI installs built
+wheels and tests Python 3.10–3.14 on Linux, plus macOS and Windows smoke coverage, and
+rebuilds the source distribution against `pytest 9.2.0`.
 The Linux Python 3.10–3.14 wheel lanes also run ID, plugin-integration, profiler, scheduling and installed-wheel
 smoke checks with pytest 7.4.4, 8.4.2, and 9.1.1 in separate environments (including the full suite on 9.1.1). The Python 3.12
 lane also runs the complete suite with pytest 9.0.2 and 9.0.3.
@@ -265,96 +269,96 @@ An independent benchmark job retains raw timings and CPU/memory observations.
 
 ## Performance evidence
 
-The historical measurements below used Ubuntu 24.04, CPython 3.14.8, pytest 9.1.1
-and Boorst 0.1.0a2. They predate assertion-location batching in 0.1.0.
-Times are medians of three fresh **full pytest runs**, including startup,
-collection, fixtures and execution. Percentages use unrounded medians.
+All timings below measure **complete fresh-process pytest runs** (interpreter startup,
+collection, fixtures, execution, and reporting), never isolated microbenchmarks alone.
+Percentages are computed from unrounded medians, and every comparison verifies matching
+test outcomes, exit codes, and—when coverage is enabled—exact `CoverageData` line and
+branch-arc sets. Synthetic results isolate specific pytest bottlenecks and do not
+predict overall application CI duration.
+
+| Optimization | Supported scope | Why it helps |
+| --- | --- | --- |
+| Native AST assertion rewriting (`0.1.5`) | `pytest 9.1.1` / `9.2.0`, CPython 3.14 (GIL) | Replaces Python `AssertionRewriter` AST visitor churn and second-pass location walks with a single preflighted Rust pass using `Py_tp_new` and inline 4-tuple coordinate stamping. |
+| Ephemeral `xdist` bytecode cache (`0.1.3`) | `pytest 9.1.1` / `9.2.0`, CPython 3.14, POSIX, `xdist >= 2` | Under `PYTHONDONTWRITEBYTECODE=1`, workers pre-warm disjoint file shards in Rust and share rewritten bytecode via a session-scoped `0700` temp directory. |
+| Directory-report reuse & `--ignore` indexing (`0.1.0`–`0.1.3`) | `pytest 9.1.1` / `9.2.0`, CPython 3.10–3.14, POSIX | Reuses sibling collector listings across explicit file arguments (including `xdist` workers and `--junitxml`) and pre-indexes `--ignore` paths as a set. |
+| Duplicate-ID bookkeeping (`0.1.0`) | `pytest 7` / `8` / `9`, CPython 3.10–3.14 (GIL) | Avoids quadratic occupied-ID set reconstruction on colliding ASCII `@pytest.mark.parametrize` IDs (`>= 64` parameters). |
+
+### Native AST assertion rewriting (version 0.1.5)
+
+Five rotating three-way fresh-process trials (`stock`, `0.1.3`, and `0.1.5`) ran on
+macOS ARM64, CPython 3.14.7, `pytest 9.2.0`, `coverage 7.18.0`, `pytest-cov 7.1.0`, and
+`pytest-xdist 3.8.0` with `PYTHONDONTWRITEBYTECODE=1` and isolated caches. The rich
+suite exercises boolean short-circuiting (`and` / `or`), calls with `*args` and keyword
+arguments, chained comparisons, walrus (`:=`) operands, attribute and subscript loads,
+unary/binary operators, and formatted assertion messages:
+
+| Cold `PYTHONDONTWRITEBYTECODE=1` workload | Stock `pytest` | Boorst `0.1.3` | Boorst `0.1.5` | Change vs Stock (vs `0.1.3`) |
+| --- | ---: | ---: | ---: | ---: |
+| Simple 32 modules (4,096 assertions), serial | 1.8689 s | 1.7682 s | **0.9349 s** | **49.98% less** (47.13% less) |
+| Simple 32 modules (4,096 assertions), serial `--cov --cov-branch` | 2.0158 s | 2.0484 s | **1.1545 s** | **42.73% less** (43.64% less) |
+| Rich 32 modules (4,096 assertions), serial | 2.9590 s | 2.5743 s | **1.4074 s** | **52.44% less** (45.33% less) |
+| Rich 32 modules (4,096 assertions), serial `--cov --cov-branch` | 3.1529 s | 3.4119 s | **2.3562 s** | **25.27% less** (30.94% less) |
+| Rich 64 modules (8,192 assertions), serial | 5.5289 s | 4.6359 s | **2.3606 s** | **57.30% less** (49.08% less) |
+| Rich 64 modules (8,192 assertions), `xdist -n 4` | 10.3739 s | 3.7732 s | **1.7772 s** | **82.87% less** (52.90% less) |
+
+In the standard two-way `benchmarks/assertions.py --repeats 5` cold/warm control (32
+modules, 256 tests, 4,096 assertions), cold plain runs measured **1.8350 s** stock
+versus **0.8186 s** enabled (**55.39% less**, 32 native batches), cold `--cov --cov-branch`
+runs measured **2.0047 s** stock versus **0.9868 s** enabled (**50.78% less**, 32 native
+batches), and warm `--cov --cov-branch` runs with lazy standby measured **0.3799 s**
+stock versus **0.3818 s** enabled (`1.9 ms` difference, zero native batches).
+
+### Multi-worker caching and large-directory discovery (version 0.1.3)
+
+Measured on macOS ARM64, CPython 3.14.7, `pytest 9.2.0`, `pytest-xdist 3.8.0`, and
+`pytest-cov 7.1.0` with `PYTHONDONTWRITEBYTECODE=1` across five alternating fresh-process
+pairs (three pairs for the 3,943-file application-layout directory slices):
+
+| Cold `PYTHONDONTWRITEBYTECODE=1` workload | Stock `pytest` | Boorst `0.1.3` | Time change |
+| --- | ---: | ---: | ---: |
+| 64 modules, 8,192 simple assertions, `-n 8` | 15.3361 s | 3.1698 s | 79.33% less |
+| 64 modules, 8,192 simple assertions, `-n 8 --cov --cov-branch` | 19.9630 s | 8.5770 s | 57.04% less |
+| 64 explicit files in 1,024-file dir, `-n 4 --junitxml` | 10.5001 s | 1.9877 s | 81.07% less |
+| 8 explicit files in 1,024-file dir, serial `--junitxml` | 0.6949 s | 0.3356 s | 51.71% less |
+| Directory `tests/` (1,024 files, 160 `--ignore`), `-n 4` | 13.9991 s | 4.3077 s | 69.23% less |
+| 8 explicit modules in 3,943-file dir + 160 `--ignore`, serial `--junitxml` | 134.1467 s | 8.1111 s | 93.95% less |
+| 43 explicit modules in 3,943-file dir, `-n 4 --junitxml` | 43.5131 s | 13.9073 s | 68.04% less |
+
+See [detailed evidence, historical 0.1.0/0.1.2 progression, and rejected experiments](RESULTS.md).
+
+### Parameter-ID and sibling-directory baselines
+
+The CI baseline measurements below used Ubuntu 24.04, CPython 3.14.8, `pytest 9.1.1`,
+and Boorst `0.1.0a2` (three fresh full pytest runs per workload):
 
 | Synthetic workload | Stock pytest | Boorst enabled | Time change |
 | --- | ---: | ---: | ---: |
 | 10,000 duplicate parameter IDs | 8.491 s | 6.685 s | 21.3% less |
 | 10,000 colliding numeric-suffix IDs | 8.291 s | 6.495 s | 21.7% less |
 | 384 explicit sibling test files | 7.755 s | 1.003 s | 87.1% less |
+| 384 files across four directories (`0.1.0a4`, macOS ARM64 / 3.14.7) | 1.963 s | 0.973 s | 50.4% less |
 | 10,000 unique IDs (control) | 6.526 s | 6.511 s | 0.2% less |
 | 8 IDs (control) | 0.244 s | 0.248 s | 1.7% more |
 
-| Optimization | Why it helps |
-| --- | --- |
-| Duplicate-ID bookkeeping | Avoids rebuilding the used-ID set for every collision; PyO3 accelerates the bounded helper. |
-| Directory-report reuse | Reuses a successful sibling-collector listing across file arguments, avoiding repeated scans and collector construction. This optimization uses Python. |
+Most ID savings come from the linear algorithm: the optimized Python comparison took
+6.739 s for duplicate IDs, versus 6.685 s with Rust (the isolated helper took 6.40 ms
+in Python and 4.34 ms in Rust). Unique and small controls made zero native ID calls.
 
-A separate local 0.1.0 candidate comparison on CPython 3.14.7 / pytest 9.1.1 used
-32 modules, 256 tests and 4,096 assertions, with five alternating full-run pairs:
-
-| Assertion-rewriting workload | Stock | Enabled | Change in wall time |
-| --- | ---: | ---: | ---: |
-| Cold bytecode cache | 1.1090 s | 0.9177 s | 17.25% less |
-| Warm bytecode cache | 0.2231 s | 0.2537 s | 13.74% more (31 ms) |
-
-The cold run used 32 native module batches; the warm run used none. Both preserved
-ordered IDs and phase outcomes. In 0.1.2, lazy verification defers full source and
-AST-schema checks until the first rewritten module, and allows `coverage.py`'s
-`sys.monitoring` `PY_START` hook when rewriter/AST internals are untraced. Five
-alternating full-run pairs on macOS ARM64, CPython 3.14.7 and pytest 9.2.0 measured
-1.3511 s stock versus 1.1450 s enabled on cold cache (15.26% less), 1.8581 s stock
-versus 1.4706 s enabled on cold cache with `--cov --cov-branch` (20.86% less), and
-0.3121 s stock versus 0.3238 s enabled on warm plain cache (11.8 ms difference).
-In 0.1.3 on the same platform, worker-sharded ephemeral caching across a 64-module,
-8,192-assertion cold `PYTHONDONTWRITEBYTECODE=1` workload measured 9.4512 s stock
-versus 2.9730 s enabled with `-n 4` (68.54% less), 15.3361 s stock versus 3.1698 s
-enabled with `-n 8` (79.33% less), and 19.9630 s stock versus 8.5770 s enabled with
-`-n 8 --cov --cov-branch` (57.04% less), while extended directory discovery and
-`--ignore` indexing reduced `-n 4 --junitxml` runs of 64 explicit files in a
-1,024-file directory from 10.5001 s stock to 1.9877 s (81.07% less).
-In 0.1.5, moving the cold-cache AST assertion rewrite pass itself into a single-pass
-native Rust rewriter reduced serial cold `PYTHONDONTWRITEBYTECODE=1` full runs of a
-64-module, 8,192-assertion realistic suite (boolean short-circuits, calls, chained
-comparisons, walrus operands, attributes, subscripts, and custom messages) from
-5.5289 s stock and 4.6359 s on 0.1.3 to 2.3606 s (57.30% less than stock, 49.08% less
-than 0.1.3), and reduced `-n 4` runs of the same suite from 10.3739 s stock and
-3.7732 s on 0.1.3 to 1.7772 s (82.87% less than stock, 52.90% less than 0.1.3).
-See [raw evidence and limits](RESULTS.md#assertion-location-batching).
-
-Most ID savings come from the algorithm: the optimized Python comparison took
-6.739 s for duplicate IDs, versus 6.685 s with Rust. The isolated helper took
-6.40 ms in Python and 4.34 ms in Rust; helper timings describe only that component.
-Unique and small controls made zero native ID calls. Ordinary suites can see little
-benefit or overhead; these synthetic results do not predict overall project CI.
-
-Both harnesses verify exact ordered node IDs, setup/call/teardown outcomes and
-exit codes. The ID harness checks parity before timing; the discovery harness
-includes identical receipt recording during timing and disables bytecode writes
-for both modes. CI requires at least 10% duplicate-workload improvement and 5%
-directory-workload improvement. Separate compatibility tests cover callbacks,
-fixtures, errors, coverage, asyncio, xdist and fallback behavior. Multi-directory
-checks include interleaved groups, directory-local fixtures, syntax errors,
-independent directory invalidation and stock fallback for overlapping groups.
-
+Both CI harnesses verify exact ordered node IDs, setup/call/teardown outcomes and
+exit codes. CI requires at least 10% duplicate-workload improvement and 5%
+directory-workload improvement on CPython 3.14.8.
 Sources: [ID measurements](https://github.com/dnikolayev/pytest-boorst/blob/v0.1.0a10/benchmarks/results/alpha2-python314-ids-ci.json),
-[directory measurements](https://github.com/dnikolayev/pytest-boorst/blob/v0.1.0a10/benchmarks/results/alpha2-python314-discovery-ci.json), and the
+[directory measurements](https://github.com/dnikolayev/pytest-boorst/blob/v0.1.0a10/benchmarks/results/alpha2-python314-discovery-ci.json),
+[multi-directory measurements](https://github.com/dnikolayev/pytest-boorst/blob/v0.1.0a10/benchmarks/results/alpha4-multiple-directories-local.json), and the
 [successful CI run](https://github.com/dnikolayev/pytest-boorst/actions/runs/37696156274).
 
-Alpha 4 also covers independent sibling groups. A macOS ARM64 / CPython
-3.14.7 / pytest 9.1.1 trial with the universal wheel measured three fresh full runs:
-
-| Additional synthetic workload | Stock pytest | Boorst enabled | Time change |
-| --- | ---: | ---: | ---: |
-| 384 files across four directories | 1.963 s | 0.973 s | 50.4% less |
-
-[Raw measurements](https://github.com/dnikolayev/pytest-boorst/blob/v0.1.0a10/benchmarks/results/alpha4-multiple-directories-local.json)
-record exact ordered-ID, phase and exit-code parity, with 380 directory reuses and
-zero native ID calls per run. This measures the Python discovery optimization.
-Alpha 3 uses stock discovery for this multi-directory plan. CI repeats the four-directory
-workload on Python 3.14.8 and retains its own raw receipt.
-
-The benchmark job uses CPython 3.14.8. Existing projects can keep their own
-Python version; the module command uses their existing environment.
-
-Reproduce with Python 3.14 and a release build:
+Reproduce locally with Python 3.14 and a release build:
 
 ```sh
 uv sync --locked --python 3.14
 uv run --no-sync maturin develop --release --locked
+uv run --no-sync python benchmarks/assertions.py --repeats 5
+uv run --no-sync python benchmarks/assertions.py --repeats 5 --coverage
 uv run --no-sync python benchmarks/run.py --size 10000 --repeats 3
 uv run --no-sync python benchmarks/discovery.py --repeats 3
 uv run --no-sync python benchmarks/discovery.py --directories 4 --repeats 3 --output benchmark-results-multiple-directories.json

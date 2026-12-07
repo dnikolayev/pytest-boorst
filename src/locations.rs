@@ -64,7 +64,7 @@ pub struct LocationPlan {
     pub(crate) assert_index: usize,
     pub(crate) keys: [Py<PyString>; 4],
     field_maps: Vec<FieldMap>,
-    rewriter: crate::rewriter::RewriterAssets,
+    rewriter: Option<crate::rewriter::RewriterAssets>,
 }
 
 // Call only for exact AST instances after validating their stock dictionary
@@ -101,7 +101,7 @@ fn same_optional(value: Option<&Bound<'_, PyAny>>, expected: Option<&Bound<'_, P
     }
 }
 
-fn coordinate(value: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn coordinate(value: &Bound<'_, PyAny>) -> bool {
     value.is_none() || value.is_exact_instance_of::<PyInt>()
 }
 
@@ -225,7 +225,10 @@ impl LocationPlan {
         module: &Bound<'py, PyAny>,
         is_920: bool,
     ) -> PyResult<Option<usize>> {
-        self.rewriter.rewrite_module(py, self, module, is_920)
+        let Some(ref rewriter) = self.rewriter else {
+            return Ok(None);
+        };
+        rewriter.rewrite_module(py, self, module, is_920)
     }
 
     fn fill_batches<'py>(&self, py: Python<'py>, batches: &Bound<'py, PyAny>) -> PyResult<bool> {
@@ -539,7 +542,7 @@ pub fn location_plan(
         });
     }
     let keys: [Py<PyString>; 4] = std::array::from_fn(|i| PyString::new(py, LOCATIONS[i]).unbind());
-    let rewriter = crate::rewriter::RewriterAssets::new(py, &schemas, &keys)?;
+    let rewriter = crate::rewriter::RewriterAssets::try_new(py, &schemas, &keys)?;
     Ok(LocationPlan {
         guard_count: guards.len(),
         schemas,

@@ -1433,13 +1433,26 @@ def test_native_rewrite_module_matches_runtime_failure_explanations(tmp_path, so
 @pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
 @pytest.mark.parametrize(
     "case",
-    ["tuple_warning", "subclass", "list_subclass", "bad_key", "deep", "docstring_attr"],
+    [
+        "tuple_warning",
+        "subclass",
+        "if_test_subclass",
+        "list_subclass",
+        "second_func_decorator_list",
+        "bad_key",
+        "deep",
+        "deep_containers",
+        "docstring_attr",
+    ],
 )
 def test_native_rewrite_module_declines_atomically_without_partial_mutation(
     native_plan, case
 ):
     callbacks = []
-    tree = ast.parse("def check(x):\n    assert x == 1\n    assert x + 1 == 2\n")
+    tree = ast.parse(
+        "def check(x):\n    assert x == 1\n    assert x + 1 == 2\n"
+        "def second(y):\n    return y\n"
+    )
     fn_body = tree.body[0].body
     if case == "tuple_warning":
         fn_body.append(ast.parse("assert (x, 'always true')\n").body[0])
@@ -1453,6 +1466,18 @@ def test_native_rewrite_module_declines_atomically_without_partial_mutation(
         custom = CustomName("x", ast.Load())
         ast.copy_location(custom, fn_body[1].test)
         fn_body[1].test = custom
+    elif case == "if_test_subclass":
+
+        class CustomConstant(ast.Constant):
+            def __getattribute__(self, name):
+                callbacks.append(name)
+                return super().__getattribute__(name)
+
+        if_stmt = ast.parse("if True:\n    assert False\n").body[0]
+        replacement = CustomConstant(True)
+        ast.copy_location(replacement, if_stmt.test)
+        if_stmt.test = replacement
+        fn_body.append(if_stmt)
     elif case == "list_subclass":
 
         class CustomList(list):
@@ -1463,6 +1488,14 @@ def test_native_rewrite_module_declines_atomically_without_partial_mutation(
         call_assert = ast.parse("assert f(1, 2)\n").body[0]
         call_assert.test.args = CustomList(call_assert.test.args)
         fn_body.append(call_assert)
+    elif case == "second_func_decorator_list":
+
+        class CustomDecorators(list):
+            def __iter__(self):
+                callbacks.append("decorator_iter")
+                return super().__iter__()
+
+        tree.body[1].decorator_list = CustomDecorators()
     elif case == "bad_key":
         fn_body[1].test.__dict__["\ud800"] = 1
     elif case == "deep":
@@ -1471,6 +1504,12 @@ def test_native_rewrite_module_declines_atomically_without_partial_mutation(
             expr = ast.copy_location(ast.UnaryOp(ast.Not(), expr), expr)
         deep_assert = ast.copy_location(ast.Assert(expr, None), expr)
         fn_body.append(deep_assert)
+    elif case == "deep_containers":
+        stmt = ast.parse("assert False\n").body[0]
+        cond = ast.parse("True").body[0].value
+        for _ in range(65):
+            stmt = ast.copy_location(ast.If(cond, [stmt], []), stmt)
+        fn_body.append(stmt)
     else:
         tree.__dict__["docstring"] = "custom"
 
@@ -1479,3 +1518,74 @@ def test_native_rewrite_module_declines_atomically_without_partial_mutation(
     assert native_plan.rewrite_module(tree, pytest.__version__ == "9.2.0") is None
     assert snapshot(tree) == before
     assert callbacks == []
+
+
+@pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_class_level_module_docstring_attribute_declines_without_invoking_descriptor(
+    tmp_path, monkeypatch, when
+):
+    path = tmp_path / "test_class_doc.py"
+    path.write_bytes(b"def test_opt_out():\n    assert 1 == 2\n")
+    calls = []
+
+    class DocDescriptor:
+        def __get__(self, instance, owner=None):
+            calls.append(instance is not None)
+            return "PYTEST_DONT_REWRITE"
+
+    with monkeypatch.context() as changed:
+        if when == "before":
+            changed.setattr(ast.Module, "docstring", DocDescriptor(), raising=False)
+        with activated(required=when == "after") as controller:
+            if when == "after":
+                changed.setattr(ast.Module, "docstring", DocDescriptor(), raising=False)
+            assert calls == []
+            expected, expected_warnings = rewritten_file(path)
+            expected_calls = calls[:]
+            calls.clear()
+            actual, actual_warnings = rewritten_file(path, rewrite._rewrite_test)
+            assert actual_warnings == expected_warnings
+            assert bytecode(actual) == bytecode(expected)
+            assert calls == expected_calls
+            assert controller.counts["accepted"] == 0
+
+
+@pytest.mark.skipif(not SUPPORTED, reason="native assertion adapter boundary")
+def test_rewritten_markers_are_not_shared_across_modules_and_partial_plan_works():
+    first = ast.parse("assert False\n")
+    second = ast.parse("assert False\n")
+    plan = _assertions.make_plan(_native)
+    assert plan.rewrite_module(first, pytest.__version__ == "9.2.0") == 1
+    first_not = first.body[3].test.op
+    first_not.extra_tag = "mutated"
+    assert plan.rewrite_module(second, pytest.__version__ == "9.2.0") == 1
+    second_not = second.body[3].test.op
+    assert first_not is not second_not
+    assert not hasattr(second_not, "extra_tag")
+
+    rows, assert_type, _ = _assertions.schemas()
+    assert_only = tuple(row for row in rows if row[0] is assert_type)
+    partial = _native.location_plan(assert_only, (int, type(None)), assert_type, ())
+    assert partial.fill_batches([]) is True
+    untouched = ast.parse("assert 1 == 1\n")
+    before = snapshot(untouched)
+    assert partial.rewrite_module(untouched, True) is None
+    assert snapshot(untouched) == before
+
+
+@pytest.mark.skipif(not NATIVE_RUNTIME, reason="requires CPython 3.14 native schema")
+def test_shared_walrus_target_declines_pytest_911_mode(native_plan):
+    tree = ast.parse(
+        "def check():\n"
+        "    x = 2\n"
+        "    assert x == (x := 2)\n"
+        "    assert (x := 3) == 3\n"
+        "    assert x == 3\n"
+    )
+    first_walrus = tree.body[0].body[1].test.comparators[0]
+    second_walrus = tree.body[0].body[2].test.left
+    second_walrus.target = first_walrus.target
+    before = snapshot(tree)
+    assert native_plan.rewrite_module(tree, False) is None
+    assert snapshot(tree) == before

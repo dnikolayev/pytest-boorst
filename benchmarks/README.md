@@ -137,11 +137,15 @@ to preserve pytest's fixture registration order. Groups below 32 files use stock
 least 5% full-run improvement for this workload as well as the single-directory
 workload. Raw receipts report exact parity and the reuse count.
 
-## Assertion-location batches
+## Native AST assertion rewriting and location batches
 
-The assertion adapter batches generated locations at module boundaries on
-pytest 9.1.1 and 9.2.0 with GIL-enabled CPython 3.14 (first introduced for 9.1.1 in
-0.1.0). Existing alpha ID/discovery
+The assertion adapter rewrites freshly parsed module assertion ASTs and stamps
+generated node locations in a single native Rust pass (`LocationPlan.rewrite_module`,
+falling back to `LocationPlan.fill_batches` or stock rewriting when needed) on
+pytest 9.1.1 and 9.2.0 with GIL-enabled CPython 3.14 (batched locations were first
+introduced for 9.1.1 in 0.1.0, extended to 9.2.0 and `coverage.py` in 0.1.2, paired
+with worker-sharded ephemeral `xdist` caching in 0.1.3, and upgraded to full native AST
+rewriting in 0.1.5). Existing alpha ID/discovery
 receipts predate this path and must keep their original versions and labels.
 
 ```sh
