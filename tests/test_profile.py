@@ -126,10 +126,11 @@ def test_profile_attributes_exclusive_fixture_setup_and_counts(pytester, workers
         [
             "*Fixture setup seconds (sum)*",
             "*Top fixture setup seconds (exclusive sum across workers):*",
-            "*late_child (function) ?4 setups?*",
-            "*dynamic_parent (function) ?4 setups?*",
         ]
     )
+    stdout_text = result.stdout.str()
+    assert "late_child (function) [4 setups]" in stdout_text
+    assert "dynamic_parent (function) [4 setups]" in stdout_text
     snapshot = json.loads((pytester.path / "fixtures.json").read_text())
     fixtures = snapshot["fixtures"]
     expected_root_setups = 2 if workers else 1
@@ -142,14 +143,37 @@ def test_profile_attributes_exclusive_fixture_setup_and_counts(pytester, workers
     else:
         assert fixtures["sub/test_alpha.py::local_mod (module)"]["setups"] == 1
         assert fixtures["sub/test_beta.py::local_mod (module)"]["setups"] == 1
-    # Exclusive attribution subtracts late_child (4 * 20ms) from dynamic_parent (4 * 10ms).
-    assert (
-        fixtures["late_child (function)"]["seconds"]
-        > fixtures["dynamic_parent (function)"]["seconds"]
-    )
     assert snapshot["fixture_setup_sum"] == pytest.approx(
         sum(item["seconds"] for item in fixtures.values())
     )
+
+
+def test_fixture_setup_exclusive_subtraction_is_exact_with_injected_clock(monkeypatch):
+    ticks = iter([10.0, 10.02, 10.17, 10.20])
+    monkeypatch.setattr(_profile.time, "perf_counter", lambda: next(ticks))
+    profiler = _profile.Profiler(SimpleNamespace())
+    parent_def = SimpleNamespace(argname="dynamic_parent", scope="function", baseid=".")
+    child_def = SimpleNamespace(
+        argname="late_child", scope="function", baseid="sub/test_alpha.py"
+    )
+    outer = profiler.pytest_fixture_setup(parent_def, None)
+    next(outer)
+    inner = profiler.pytest_fixture_setup(child_def, None)
+    next(inner)
+    with pytest.raises(StopIteration):
+        next(inner)
+    with pytest.raises(StopIteration):
+        next(outer)
+    data = profiler.snapshot()
+    assert data["fixtures"]["dynamic_parent (function)"]["setups"] == 1
+    assert data["fixtures"]["dynamic_parent (function)"]["seconds"] == pytest.approx(
+        0.05
+    )
+    assert data["fixtures"]["sub/test_alpha.py::late_child (function)"]["setups"] == 1
+    assert data["fixtures"]["sub/test_alpha.py::late_child (function)"][
+        "seconds"
+    ] == pytest.approx(0.15)
+    assert data["fixture_setup_sum"] == pytest.approx(0.20)
 
 
 def test_profile_xdist_reports_worker_collection_and_controller_wall(pytester):

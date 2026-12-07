@@ -213,8 +213,29 @@ class Scheduler:
         self.reports = {}
         self.history = {}
 
-    def pytest_report_header(self):
+    def _check_ownership(self, config):
         if self.base is None:
+            return False
+        if not _verified_provider(self.provider, self.base, self.provider_hashes):
+            self.reason = "scheduler provider changed; using stock scheduling"
+            return False
+        hook = getattr(config, "hook", None)
+        make_scheduler = getattr(hook, "pytest_xdist_make_scheduler", None)
+        if make_scheduler is not None:
+            for impl in make_scheduler.get_hookimpls():
+                if impl.plugin is self:
+                    continue
+                if (
+                    type(impl.plugin) is not self.provider
+                    or getattr(impl.function, "__func__", None)
+                    is not self.provider.pytest_xdist_make_scheduler
+                ):
+                    self.reason = "another plugin controls scheduling"
+                    return False
+        return True
+
+    def pytest_report_header(self):
+        if not self._check_ownership(self.config):
             return f"boorst schedule: fallback ({self.reason})"
         count = len(self.history)
         noun = "duration" if count == 1 else "durations"
@@ -223,21 +244,8 @@ class Scheduler:
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_xdist_make_scheduler(self, config, log):
-        if self.base is None:
+        if not self._check_ownership(config):
             return None
-        if not _verified_provider(self.provider, self.base, self.provider_hashes):
-            self.reason = "scheduler provider changed; using stock scheduling"
-            return None
-        for impl in config.hook.pytest_xdist_make_scheduler.get_hookimpls():
-            if impl.plugin is self:
-                continue
-            if (
-                type(impl.plugin) is not self.provider
-                or getattr(impl.function, "__func__", None)
-                is not self.provider.pytest_xdist_make_scheduler
-            ):
-                self.reason = "another plugin controls scheduling"
-                return None
         owner = self
         self.active = True
         self.reason = "learning durations; stock loadscope order"

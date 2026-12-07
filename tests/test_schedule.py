@@ -269,11 +269,14 @@ def test_custom_scheduler_remains_in_control(pytester):
     """)
     pytester.makepyfile("def test_example(): pass")
     result = pytester.runpytest_subprocess(
-        "-q", "-n", "2", "--dist=loadscope", "--boorst-schedule"
+        "-n", "2", "--dist=loadscope", "--boorst-schedule"
     )
     result.assert_outcomes(passed=1)
     result.stdout.fnmatch_lines(
-        ["*boorst schedule: another plugin controls scheduling*"]
+        [
+            "*boorst schedule: fallback (another plugin controls scheduling)*",
+            "*boorst schedule: another plugin controls scheduling*",
+        ]
     )
 
 
